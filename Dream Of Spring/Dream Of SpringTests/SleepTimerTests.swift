@@ -125,8 +125,7 @@ struct SleepTimerControllerTests {
         let submenu = try #require(content.menu.item(withTitle: "Sleep Timers")?.submenu)
         let battery = try #require(submenu.item(withTitle: "On battery: 7 min")?.submenu)
         #expect(battery.item(withTitle: "7 min")?.state == .on, "Custom values stay visible")
-        #expect(submenu.item(withTitle: "On power adapter: 10 min") != nil)
-        #expect(submenu.item(withTitle: "Display turns off after: 5 min on battery, 5 min on power adapter") != nil)
+        #expect(submenu.items.map(\.title) == ["On battery: 7 min", "On power adapter: 10 min"])
 
         battery.performActionForItem(at: battery.indexOfItem(withTitle: "1 hour"))
         #expect(stored.timers[.battery]?.systemMinutes == 60)

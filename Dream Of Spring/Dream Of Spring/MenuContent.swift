@@ -233,7 +233,6 @@ final class MenuContent: NSObject, NSMenuDelegate {
         }
         let helper = enforcer.closedLidController
         let canChange = !helper.needsApproval && !timers.isChanging
-        submenu.addText("Put the Mac to sleep after inactivity:")
         for source in SleepTimerSource.allCases {
             guard let current = settings.timers[source]?.systemMinutes else { continue }
             let options = menuOptions(including: current)
@@ -244,20 +243,6 @@ final class MenuContent: NSObject, NSMenuDelegate {
                     enforcer.setSleepTimer(minutes: minutes, for: source)
                 }
             }
-        }
-        let display = SleepTimerSource.allCases.compactMap { source -> String? in
-            guard let minutes = settings.timers[source]?.displayMinutes else { return nil }
-            return "\(SleepTimerSettings.label(minutes: minutes)) \(source.label.lowercased())"
-        }
-        if !display.isEmpty {
-            submenu.addItem(.separator())
-            submenu.addText("Display turns off after: \(display.joined(separator: ", "))")
-            let shorter = SleepTimerSource.allCases.contains { source in
-                guard let t = settings.timers[source], let d = t.displayMinutes else { return false }
-                return t.systemMinutes != 0 && (d == 0 || t.systemMinutes < d)
-            }
-            if shorter { submenu.addText("System sleep shorter than display sleep is unusual") }
-            submenu.addText("Change display sleep in System Settings → Lock Screen")
         }
         if helper.needsApproval {
             submenu.addItem(.separator())
