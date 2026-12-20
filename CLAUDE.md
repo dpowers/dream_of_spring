@@ -72,8 +72,14 @@ to `art.gardenplanner.Dream-Of-Spring.LidHelper`. Re-signing a standalone
 executable otherwise defaults to its filename. Packaging checks the XPC
 requirement on every architecture before notarization.
 
-If `launchctl print system/art.gardenplanner.Dream-Of-Spring.LidHelper` shows
-a stale signing identity after an update, quit Dream Of Spring and run
+If **Keep Awake timed out** appears, keep the lid open. Choose **Retry Keep
+Awake** to try again without restarting the timer. If the helper still
+doesn't respond, choose **Repair Helper…** at the top of the menu and
+confirm. This replaces the helper registration, which can still refer to
+an older build after an update. If Settings opens, allow background activity
+and check the menu again for active protection before closing the lid.
+
+For older builds that lack this menu action, quit Dream Of Spring and run
 `open "/Applications/Dream Of Spring.app" --args --repair-helper`. This
 removes an enabled registration before normal startup registers the installed
 helper. macOS may require renewed approval in Login Items. If approval is

@@ -17,12 +17,17 @@ final class ClosedLidController {
     var needsApproval: Bool { serviceStatus == .requiresApproval }
     // An operation can fail even when the helper is registered. Keep retries
     // available in that case, including timer edits after a lid-only failure.
-    var canUseHelper: Bool { serviceStatus == nil || serviceStatus == .enabled }
+    var canUseHelper: Bool { !isRepairing && (serviceStatus == nil || serviceStatus == .enabled) }
     private(set) var hasFailure = false
+    private var connectionFailed = false
+    private(set) var isRepairing = false
+    var canRepair: Bool { connectionFailed && canUseHelper && pending.seconds > 0 && releaseWaiters.isEmpty }
     private let disabled: Bool
     private let transport: Transport?
-    private let readServiceStatus: @MainActor () -> SMAppService.Status
+    private let requestTimeout: Duration
+    private let readServiceStatus: (@MainActor () -> SMAppService.Status)?
     private let registerService: @MainActor () throws -> Void
+    private let unregisterService: @MainActor () async throws -> Void
     private let openSettings: @MainActor () -> Void
     private var serviceStatus: SMAppService.Status?
     private var connection: NSXPCConnection?
@@ -41,17 +46,27 @@ final class ClosedLidController {
     }
 
     init(disabled: Bool = EnforcementRuntime.isDisabled, transport: Transport? = nil,
-         readServiceStatus: @MainActor @escaping () -> SMAppService.Status = {
-             SMAppService.daemon(plistName: ClosedLidService.plistName).status
-         },
+         requestTimeout: Duration = .seconds(3),
+         readServiceStatus: (@MainActor () -> SMAppService.Status)? = nil,
          registerService: @MainActor @escaping () throws -> Void = {
              try SMAppService.daemon(plistName: ClosedLidService.plistName).register()
+         },
+         unregisterService: @MainActor @escaping () async throws -> Void = {
+             try await SMAppService.daemon(plistName: ClosedLidService.plistName).unregister()
          },
          openSettings: @MainActor @escaping () -> Void = { SMAppService.openSystemSettingsLoginItems() }) {
         self.disabled = disabled
         self.transport = transport
-        self.readServiceStatus = readServiceStatus
+        self.requestTimeout = requestTimeout
+        // An injected transport only observes registration when the test
+        // also supplies a simulated service.
+        if transport == nil && readServiceStatus == nil {
+            self.readServiceStatus = { SMAppService.daemon(plistName: ClosedLidService.plistName).status }
+        } else {
+            self.readServiceStatus = readServiceStatus
+        }
         self.registerService = registerService
+        self.unregisterService = unregisterService
         self.openSettings = openSettings
     }
 
@@ -59,7 +74,7 @@ final class ClosedLidController {
     /// macOS approval is still required for a privileged daemon. Do not repeatedly
     /// register a denied service or open Settings without a user action.
     func prepareSupport() {
-        guard !disabled, transport == nil else { return }
+        guard !disabled, let readServiceStatus else { return }
         do {
             let status = readServiceStatus()
             if status == .notRegistered || status == .notFound { try registerService() }
@@ -82,14 +97,33 @@ final class ClosedLidController {
     }
 
     /// An approved registration can still point at an old build’s signing
-    /// requirements. Wait for removal before normal startup registers the
-    /// installed copy. Never reset a service awaiting user approval.
-    func resetRegistrationAtStartup(unregister: @MainActor () async throws -> Void = {
-        try await SMAppService.daemon(plistName: ClosedLidService.plistName).unregister()
-    }) async {
-        guard !disabled, transport == nil, readServiceStatus() == .enabled else { return }
+    /// requirements. Only the explicit repair command or a confirmed menu
+    /// action can replace it. Never reset a service awaiting user approval.
+    func repairRegistration(atStartup: Bool = false) async {
+        guard !disabled, !isRepairing, readServiceStatus != nil else { return }
+        refreshSupport()
+        guard serviceStatus == .enabled, atStartup ? generation == 0 : canRepair else { return }
+        isRepairing = true
+        defer { isRepairing = false }
+        // A poll may have started a new renewal while the menu was open.
+        // Ignore its late reply and leave resumption to a fresh policy check.
+        timeoutTask?.cancel()
+        inFlight = false
+        connection?.invalidate()
+        connection = nil
+        connectionFailed = false
+        message = "Repairing the background helper. Keep the lid open."
         do {
-            try await unregister()
+            try await unregisterService()
+            serviceStatus = nil
+            prepareSupport()
+            // macOS can briefly reject registration after unregister completes.
+            // Retry once only if the service is still absent.
+            if serviceStatus == .notRegistered {
+                try await Task.sleep(for: .seconds(1))
+                refreshSupport()
+                if serviceStatus == .notRegistered { prepareSupport() }
+            }
         } catch {
             refreshSupport()
             if !needsApproval {
@@ -101,10 +135,11 @@ final class ClosedLidController {
     }
 
     func refreshSupport() {
-        guard !disabled, transport == nil else { return }
+        guard !disabled, let readServiceStatus else { return }
         let status = readServiceStatus()
         guard status != serviceStatus else { return }
         serviceStatus = status
+        connectionFailed = false
         if status != .enabled { isActive = false }
         hasFailure = status != .enabled && !needsApproval
         if needsApproval {
@@ -151,14 +186,11 @@ final class ClosedLidController {
         if request.seconds > 0 {
             possiblyActiveUntil = ProcessInfo.processInfo.systemUptime + ClosedLidService.maximumLeaseSeconds
         }
-        timeoutTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, self.inFlight, self.generation == ticket else { return }
-            self.connection?.invalidate()
-            self.connection = nil
-            self.complete(ticket: ticket, request: request, success: false,
+        timeoutTask = Task { [weak self, requestTimeout] in
+            do { try await Task.sleep(for: requestTimeout) } catch { return }
+            self?.complete(ticket: ticket, request: request, success: false, connectionFailed: true,
                 detail: request.seconds > 0
-                    ? "Keep Awake timed out. Your Mac may sleep when you close the lid."
+                    ? "Keep Awake timed out"
                     : "Keep Awake timed out. Couldn’t confirm that normal sleep was restored.")
         }
         let reply: Reply = { [weak self] success, detail in
@@ -178,12 +210,13 @@ final class ClosedLidController {
                 client.resume()
                 connection = client
             }
-            let proxy = connection?.remoteObjectProxyWithErrorHandler { error in
+            let proxy = connection?.remoteObjectProxyWithErrorHandler { [weak self] error in
                 Logger(subsystem: ClosedLidService.name, category: "Setup").error("Helper connection failed: \(String(describing: error), privacy: .public)")
                 Task { @MainActor in
-                    reply(false, request.seconds > 0
-                        ? "Can’t reach the helper. Your Mac may sleep when you close the lid."
-                        : "Can’t reach the helper to confirm that normal sleep is back.")
+                    self?.complete(ticket: ticket, request: request, success: false, connectionFailed: true,
+                        detail: request.seconds > 0
+                            ? "Can’t reach the Keep Awake helper"
+                            : "Can’t reach the helper to confirm that normal sleep is back.")
                 }
             } as? ClosedLidServiceProtocol
             proxy?.setLease(seconds: request.seconds, allowOnBattery: request.allowOnBattery, protectBattery: request.protectBattery,
@@ -193,12 +226,13 @@ final class ClosedLidController {
         }
     }
 
-    private func complete(ticket: Int, request: Request, success: Bool, detail: String) {
+    private func complete(ticket: Int, request: Request, success: Bool, connectionFailed: Bool = false, detail: String) {
         guard inFlight, generation == ticket else { return }
         timeoutTask?.cancel()
         inFlight = false
         // A reply sent before approval was revoked cannot confirm current protection.
         if canUseHelper {
+            self.connectionFailed = connectionFailed && request.seconds > 0
             isActive = success && request.seconds > 0
             hasFailure = !success
             message = success ? (isActive ? "Closed-lid protection active" : "Closed-lid protection released") : detail

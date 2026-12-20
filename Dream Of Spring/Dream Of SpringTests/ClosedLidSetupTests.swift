@@ -35,14 +35,15 @@ struct ClosedLidSetupTests {
     }
 
     @Test func approvedServiceNeedsNoExtraActivationAndRevocationIsVisible() {
-        var status = SMAppService.Status.enabled
+        @MainActor final class Service { var status = SMAppService.Status.enabled }
+        let service = Service()
         var registrations = 0
         let controller = ClosedLidController(disabled: false,
-            readServiceStatus: { status }, registerService: { registrations += 1 })
+            readServiceStatus: { service.status }, registerService: { registrations += 1 })
         controller.prepareSupport()
         #expect(registrations == 0)
         #expect(controller.message.hasPrefix("Ready"))
-        status = .requiresApproval
+        service.status = .requiresApproval
         controller.update(seconds: 0, protectBattery: true, reserve: 20)
         #expect(controller.needsApproval)
     }
@@ -67,23 +68,41 @@ struct ClosedLidSetupTests {
             readServiceStatus: { status }, registerService: {
                 calls.append("register")
                 status = .requiresApproval
+            }, unregisterService: {
+                calls.append("unregister")
+                status = .notRegistered
             })
-        await controller.resetRegistrationAtStartup {
-            calls.append("unregister")
-            status = .notRegistered
-        }
+        await controller.repairRegistration(atStartup: true)
         controller.prepareSupport()
         #expect(calls == ["unregister", "register"])
         #expect(controller.needsApproval)
         #expect(!controller.hasFailure)
         #expect(!controller.isActive)
-        await controller.resetRegistrationAtStartup { Issue.record("Must respect pending approval") }
+        await controller.repairRegistration(atStartup: true)
+        #expect(calls == ["unregister", "register"], "Must respect pending approval")
+    }
+
+    @Test func repairRetriesTransientRegistrationFailureOnce() async {
+        var status = SMAppService.Status.enabled
+        var attempts = 0
+        let controller = ClosedLidController(disabled: false, readServiceStatus: { status },
+            registerService: {
+                attempts += 1
+                if attempts == 1 { throw NSError(domain: SMAppServiceErrorDomain, code: 1) }
+                status = .enabled
+            }, unregisterService: { status = .notRegistered })
+        await controller.repairRegistration(atStartup: true)
+        #expect(attempts == 2)
+        #expect(controller.canUseHelper)
+        #expect(!controller.hasFailure)
+        #expect(!controller.isActive)
     }
 
     @Test func failedRepairKeepsTheRegistrationAndReportsTheError() async {
         let controller = ClosedLidController(disabled: false, readServiceStatus: { .enabled },
-            registerService: { Issue.record("Must not register twice") })
-        await controller.resetRegistrationAtStartup { throw NSError(domain: SMAppServiceErrorDomain, code: 1) }
+            registerService: { Issue.record("Must not register twice") },
+            unregisterService: { throw NSError(domain: SMAppServiceErrorDomain, code: 1) })
+        await controller.repairRegistration(atStartup: true)
         controller.prepareSupport()
         #expect(controller.hasFailure)
         #expect(controller.message.contains("repair"))
@@ -93,8 +112,9 @@ struct ClosedLidSetupTests {
         var operations = 0
         let controller = ClosedLidController(disabled: true,
             readServiceStatus: { operations += 1; return .notRegistered },
-            registerService: { operations += 1 }, openSettings: { operations += 1 })
-        await controller.resetRegistrationAtStartup { operations += 1 }
+            registerService: { operations += 1 }, unregisterService: { operations += 1 },
+            openSettings: { operations += 1 })
+        await controller.repairRegistration(atStartup: true)
         controller.prepareSupport()
         controller.update(seconds: 0, protectBattery: true, reserve: 20)
         controller.openApprovalSettings()

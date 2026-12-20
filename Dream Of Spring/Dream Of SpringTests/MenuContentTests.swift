@@ -47,12 +47,121 @@ struct MenuContentTests {
         return item
     }
 
-    @Test func keepAwakeTimeoutIsTheFirstActionAndRetryKeepsTheOriginalDeadline() throws {
+    private func startAndWaitForTimeout(_ fixture: Fixture) async throws {
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.enforcer.keepAwake(minutes: 1)
+        for _ in 0..<100 {
+            if fixture.enforcer.closedLidController.hasFailure { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(fixture.enforcer.closedLidController.canRepair)
+        fixture.open()
+    }
+
+    @Test func timeoutOffersRepairAndSeparateRetryWithOriginalDeadline() async throws {
         var requests: [Double] = []
-        let timeout = "Keep Awake timed out. Your Mac may sleep when you close the lid."
         let helper = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
             requests.append(seconds)
-            reply(requests.count > 1, timeout)
+            if requests.count > 1 { reply(true, "") }
+        }, requestTimeout: .zero, readServiceStatus: { .enabled },
+            unregisterService: { Issue.record("Retry must not reset registration") })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        try await startAndWaitForTimeout(fixture)
+        let menu = fixture.content.menu
+        let warning = try requireWarning(in: menu, containing: "Keep Awake timed out")
+        #expect(menu.items.first === warning)
+        #expect(warning.title.contains("Repair Helper…"))
+        #expect(warning.subtitle?.contains("Keep the lid open") == true)
+        let retry = try #require(menu.items.firstIndex { $0.title == "Retry Keep Awake" })
+        #expect(requests == [10])
+
+        fixture.sensors.uptime = 55
+        menu.performActionForItem(at: retry)
+        #expect(requests == [10, 5])
+        #expect(helper.isActive)
+        menu.performActionForItem(at: retry)
+        await fixture.enforcer.repairKeepAwake()
+        #expect(requests == [10, 5], "A stale menu action must not retry after recovery")
+        fixture.open()
+        #expect(!menu.items.contains { $0.title.contains("Repair Helper") })
+        #expect(menu.item(withTitle: "Keeping awake with lid closed · 5 s left") != nil)
+        #expect(fixture.sensors.sleepCalls == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func repairDiscardsOldRepliesAndRechecksDeadline(expired: Bool) async throws {
+        var status = SMAppService.Status.enabled
+        var requests: [Double] = []
+        var replies: [ClosedLidController.Reply] = []
+        var repaired = false
+        let helper = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            requests.append(seconds)
+            if repaired { reply(true, "") } else { replies.append(reply) }
+        }, requestTimeout: .zero, readServiceStatus: { status },
+            registerService: { status = .enabled; repaired = true },
+            unregisterService: { status = .notRegistered })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        try await startAndWaitForTimeout(fixture)
+        fixture.enforcer.tick() // Automatic retry in flight when repair is selected.
+        try #require(replies.count == 2)
+        fixture.sensors.uptime = expired ? 61 : 55
+        await fixture.enforcer.repairKeepAwake()
+        #expect(repaired)
+        replies[1](false, "Old connection")
+        replies[0](true, "")
+        #expect(!helper.hasFailure)
+        #expect(helper.isActive == !expired)
+        #expect(requests == [10, 10, expired ? 0 : 5])
+        #expect(fixture.sensors.sleepCalls == 0)
+    }
+
+    @Test func repairOpensSettingsOnlyWhenApprovalIsNeeded() async throws {
+        var status = SMAppService.Status.enabled
+        var opens = 0
+        var removals = 0
+        let helper = ClosedLidController(disabled: false, transport: { _, _, _, _, _ in },
+            requestTimeout: .zero, readServiceStatus: { status },
+            registerService: { status = .requiresApproval },
+            unregisterService: { removals += 1; status = .notRegistered },
+            openSettings: { opens += 1 })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        try await startAndWaitForTimeout(fixture)
+        #expect(opens == 0 && removals == 0)
+        await fixture.enforcer.repairKeepAwake()
+        await fixture.enforcer.repairKeepAwake()
+        #expect(opens == 1 && removals == 1)
+        #expect(!helper.isActive)
+        fixture.open()
+        #expect(fixture.content.menu.items.first?.title.contains("Open Settings") == true)
+    }
+
+    @Test func cancellingAfterTimeoutInvalidatesBothRecoveryActions() async throws {
+        var requests: [Double] = []
+        let helper = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            requests.append(seconds)
+            if seconds == 0 { reply(true, "") }
+        }, requestTimeout: .zero, readServiceStatus: { .enabled },
+            unregisterService: { Issue.record("Cancelled protection must not trigger repair") })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        try await startAndWaitForTimeout(fixture)
+        let menu = fixture.content.menu
+        let retry = try #require(menu.items.firstIndex { $0.title == "Retry Keep Awake" })
+        fixture.enforcer.cancelKeepAwake()
+        menu.performActionForItem(at: retry)
+        await fixture.enforcer.repairKeepAwake()
+        #expect(requests == [10, 0])
+        #expect(!helper.canRepair)
+        #expect(!helper.isActive)
+    }
+
+    @Test func helperRefusalShowsItsOwnRemedyWithoutRegistrationRepair() throws {
+        let helper = ClosedLidController(disabled: false, transport: { _, _, _, _, reply in
+            reply(false, "Sleep is already disabled. Check other keep-awake apps.")
         })
         let fixture = Fixture(controller: helper)
         defer { fixture.cleanUp() }
@@ -61,22 +170,9 @@ struct MenuContentTests {
         fixture.enforcer.keepAwake(minutes: 1)
         fixture.open()
         let menu = fixture.content.menu
-        let warning = try requireWarning(in: menu, containing: "Your Mac may sleep")
-        #expect(menu.items.first === warning)
-        #expect(warning.title == timeout)
+        let warning = try requireWarning(in: menu, containing: "Check other keep-awake apps")
         #expect(warning.subtitle == "Retry Keep Awake")
-        #expect(requests == [10])
-
-        fixture.sensors.uptime = 55
-        menu.performActionForItem(at: 0)
-        #expect(requests == [10, 5])
-        #expect(helper.isActive)
-        menu.performActionForItem(at: 0)
-        #expect(requests == [10, 5], "A stale menu action must not retry after recovery")
-        fixture.open()
-        #expect(!menu.items.contains { $0.title.contains("timed out") })
-        #expect(menu.item(withTitle: "Keeping awake with lid closed · 5 s left") != nil)
-        #expect(fixture.sensors.sleepCalls == 0)
+        #expect(!menu.items.contains { $0.title.contains("Repair Helper") })
     }
 
     @Test func failedReleaseDoesNotOfferToRestartKeepAwake() throws {
