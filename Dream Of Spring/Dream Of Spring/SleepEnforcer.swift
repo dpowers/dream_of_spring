@@ -230,6 +230,16 @@ final class SleepEnforcer {
         tick()
     }
 
+    func repairKeepAwake() async {
+        guard !isSleeping, !isTerminating, !sleepRequestPending, !sleepTimers.isChanging,
+              closedLidController.canRepair else { return }
+        await closedLidController.repairRegistration()
+        guard !isTerminating else { return }
+        if closedLidController.needsApproval { closedLidController.openApprovalSettings() }
+        // Recompute eligibility and time left, including cancellation during repair.
+        tick()
+    }
+
     func sleepNow() {
         suspendClosedLidProtection()
         performSleepRequest(manual: true)

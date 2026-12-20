@@ -102,10 +102,20 @@ final class MenuContent: NSObject, NSMenuDelegate {
 
     private func addHelperWarning(to menu: NSMenu) {
         let helper = enforcer.closedLidController
-        if helper.needsApproval {
+        if helper.isRepairing {
+            menu.addText("Repairing the background helper. Keep the lid open.")
+        } else if helper.needsApproval {
             addApprovalAction(to: menu, title: "Closed-lid protection is off — Open Settings…")
         } else if !helper.canUseHelper {
             addSetupAction(to: menu)
+        } else if helper.canRepair && !enforcer.sleepTimers.isChanging {
+            menu.addWarningAction("\(helper.message) — Repair Helper…",
+                                  subtitle: "Keep the lid open. Your Mac may sleep if you close it.") { [weak self] in
+                self?.confirmHelperRepair()
+            }
+            menu.addAction("Retry Keep Awake") { [enforcer] in
+                if helper.canRepair { enforcer.tick() }
+            }
         } else if helper.hasFailure {
             if enforcer.closedLidNeedsAttention {
                 menu.addWarningAction(helper.message, subtitle: "Retry Keep Awake") { [enforcer] in
@@ -121,6 +131,23 @@ final class MenuContent: NSObject, NSMenuDelegate {
             return
         }
         menu.addItem(.separator())
+    }
+
+    private func confirmHelperRepair() {
+        let helper = enforcer.closedLidController
+        guard helper.canRepair, !enforcer.sleepTimers.isChanging else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Repair the Keep Awake helper?"
+        alert.informativeText = """
+        The background helper isn’t responding. Repair registers it again with macOS. If System Settings opens, turn on Dream Of Spring under Background App Activity.
+
+        Keep the lid open until the menu confirms that closed-lid protection is active.
+        """
+        alert.addButton(withTitle: "Repair Helper")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { [enforcer] in await enforcer.repairKeepAwake() }
     }
 
     private func addSetupAction(to menu: NSMenu) {
@@ -311,7 +338,9 @@ final class MenuContent: NSObject, NSMenuDelegate {
             addIssue(failure, to: menu)
             addIssue(failure, to: submenu)
         }
-        if helper.needsApproval {
+        if helper.isRepairing {
+            submenu.addText("Repairing the background helper…")
+        } else if helper.needsApproval {
             addApprovalAction(to: submenu, title: "Enable sleep timer changes in Settings…")
         } else if !helper.canUseHelper {
             addSetupAction(to: submenu)

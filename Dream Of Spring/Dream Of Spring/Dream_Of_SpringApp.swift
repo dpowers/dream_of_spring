@@ -19,7 +19,7 @@ final class SleepApplicationDelegate: NSObject, NSApplicationDelegate {
         let controller = ClosedLidController()
         if ProcessInfo.processInfo.arguments.contains("--repair-helper") {
             Task {
-                await controller.resetRegistrationAtStartup()
+                await controller.repairRegistration(atStartup: true)
                 start(controller)
             }
         } else {
