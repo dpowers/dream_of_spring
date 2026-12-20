@@ -17,13 +17,13 @@ struct MenuContentTests {
         let enforcer: SleepEnforcer
         let content: MenuContent
 
-        init() {
+        init(controller: ClosedLidController? = nil) {
             let defaults = UserDefaults(suiteName: suite)!
             let sensors = sensors
             enforcer = SleepEnforcer(whitelist: Whitelist(defaults: defaults),
                 batteryPreferences: BatteryPreferences(defaults: defaults),
                 closedLidPreferences: ClosedLidPreferences(defaults: defaults),
-                startAutomatically: false, uptime: { sensors.uptime },
+                closedLidController: controller, startAutomatically: false, uptime: { sensors.uptime },
                 readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return true })
             content = MenuContent(enforcer: enforcer,
                 launchAtLogin: LaunchAtLogin(startAutomatically: false, readStatus: { .notRegistered }))
@@ -32,6 +32,36 @@ struct MenuContentTests {
 
         func open() { content.menuWillOpen(content.menu) }
         func cleanUp() { UserDefaults.standard.removePersistentDomain(forName: suite) }
+    }
+
+    @Test func keepAwakeMenuShowsConfirmedProtectionAndCancels() throws {
+        var replies: [ClosedLidController.Reply] = []
+        let controller = ClosedLidController(disabled: false, transport: { _, _, _, _, reply in
+            replies.append(reply)
+        })
+        let fixture = Fixture(controller: controller)
+        defer { fixture.cleanUp() }
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.open()
+        let menu = fixture.content.menu
+        let choices = try #require(menu.item(withTitle: "Keep Awake with Lid Closed")?.submenu)
+        let index = try #require(choices.items.firstIndex { $0.title == "15 min" })
+        choices.performActionForItem(at: index)
+        fixture.open()
+        #expect(menu.items.contains { $0.title.contains("protection inactive") })
+        try #require(replies.count == 1)
+        replies.removeFirst()(true, "")
+        fixture.sensors.uptime = 1
+        fixture.open()
+        #expect(menu.item(withTitle: "Keeping awake with lid closed · 14 min 59 s left") != nil)
+        #expect(menu.item(withTitle: "Nothing is blocking sleep") == nil)
+        let cancel = try #require(menu.items.firstIndex { $0.title == "Cancel Keep Awake" })
+        menu.performActionForItem(at: cancel)
+        try #require(replies.count == 1)
+        replies.removeFirst()(true, "")
+        #expect(!controller.isActive)
+        #expect(fixture.enforcer.keepAwakeRemaining == nil)
     }
 
     @Test func pollingPreservesOpenSubtreeAndReopeningRefreshesSnapshot() throws {

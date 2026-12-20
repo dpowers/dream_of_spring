@@ -55,8 +55,10 @@ nonisolated enum ClosedLidPolicy {
     }
 
     static func leaseSeconds(lid: LidState, battery: BatteryState?, remainingBatterySeconds: TimeInterval?,
-                             suspended: Bool, hasEligibleAssertion: Bool) -> TimeInterval {
-        guard lid != .unavailable, battery != nil, !suspended, hasEligibleAssertion else { return 0 }
-        return max(0, min(ClosedLidService.maximumLeaseSeconds, remainingBatterySeconds ?? .infinity))
+                             suspended: Bool, hasEligibleAssertion: Bool, timerRemaining: TimeInterval) -> TimeInterval {
+        guard lid != .unavailable, battery != nil, !suspended else { return 0 }
+        // App permissions remain independent when the manual timer ends.
+        let requested = hasEligibleAssertion ? ClosedLidService.maximumLeaseSeconds : timerRemaining
+        return max(0, min(requested, ClosedLidService.maximumLeaseSeconds, remainingBatterySeconds ?? .infinity))
     }
 }

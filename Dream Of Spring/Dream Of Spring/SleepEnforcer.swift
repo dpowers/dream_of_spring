@@ -24,6 +24,10 @@ final class SleepEnforcer {
     private(set) var lidState: LidState = .unavailable
     private(set) var closedLidLeaseSeconds: TimeInterval = 0
     private(set) var closedLidSuspended = false
+    private var keepAwakeDeadline: TimeInterval?
+    var keepAwakeRemaining: TimeInterval? {
+        keepAwakeDeadline.map { max(0, $0 - uptime()) }
+    }
     private var suspendedInputCount: UInt64?
     private var sleepRequestPending = false
     /// Whether the automatic request being released for is still wanted.
@@ -153,7 +157,9 @@ final class SleepEnforcer {
         if battery == nil { return "Closed-lid protection unavailable: battery status unknown" }
         // Active protection is shown on the "Keeping Mac awake" rows instead.
         if closedLidController.isActive { return nil }
-        if closedLidLeaseSeconds > 0 { return closedLidController.message }
+        if closedLidLeaseSeconds > 0 {
+            return closedLidController.needsApproval ? closedLidController.message : "Waiting for closed-lid protection"
+        }
         return nil
     }
 
@@ -216,6 +222,20 @@ final class SleepEnforcer {
         sleepTimers.set(minutes: minutes, for: source) { [weak self] in self?.tick() }
     }
 
+    /// One session, measured from the latest selection. Never persist an override.
+    func keepAwake(minutes: Int) {
+        guard (1...SleepTimerSettings.maximumMinutes).contains(minutes),
+              !isSleeping, !isTerminating, !sleepRequestPending else { return }
+        closedLidSuspended = false
+        keepAwakeDeadline = uptime() + TimeInterval(minutes * 60)
+        tick()
+    }
+
+    func cancelKeepAwake() {
+        keepAwakeDeadline = nil
+        tick()
+    }
+
     func sleepNow() {
         suspendClosedLidProtection()
         performSleepRequest(manual: true)
@@ -223,6 +243,7 @@ final class SleepEnforcer {
 
     func prepareForTermination(_ completion: @escaping @MainActor () -> Void) {
         isTerminating = true
+        keepAwakeDeadline = nil
         pollTask?.cancel()
         closedLidController.releaseForSleep { success, _ in
             if success { completion() }
@@ -237,6 +258,7 @@ final class SleepEnforcer {
     }
 
     private func suspendClosedLidProtection() {
+        keepAwakeDeadline = nil
         closedLidSuspended = true
         suspendedInputCount = startAutomatically ? PowerSafetyReadings.humanActivity().count : latestInputs?.humanInputCount
         closedLidLeaseSeconds = 0
@@ -300,12 +322,15 @@ final class SleepEnforcer {
            let current = inputs.humanInputCount, previous != current {
             closedLidSuspended = false
         }
+        let remaining = keepAwakeRemaining ?? 0
+        if remaining == 0 || batteryPlan?.remainingSeconds == 0 { keepAwakeDeadline = nil }
+        let eligible = inputs.assertionsAvailable ? eligibleClosedLidBlockers : []
         closedLidLeaseSeconds = ClosedLidPolicy.leaseSeconds(lid: lidState, battery: battery,
             remainingBatterySeconds: batteryPlan?.remainingSeconds,
             suspended: closedLidSuspended || sleepRequestPending || isTerminating,
-            hasEligibleAssertion: inputs.assertionsAvailable && !eligibleClosedLidBlockers.isEmpty)
+            hasEligibleAssertion: !eligible.isEmpty, timerRemaining: remaining)
         closedLidController.update(seconds: closedLidLeaseSeconds,
-            allowOnBattery: eligibleClosedLidBlockers.contains {
+            allowOnBattery: keepAwakeDeadline != nil || eligible.contains {
                 closedLidPreferences.permission(for: $0.policyIdentifiers)?.onlyOnExternalPower == false
             },
             protectBattery: batteryPreferences.isEnabled, reserve: batteryPreferences.reservePercentage)
@@ -364,7 +389,10 @@ final class SleepEnforcer {
     /// Shorten the final poll to the battery deadline; don't add the normal
     /// 15-second grace or a full polling interval to either battery cap.
     var nextPollSeconds: TimeInterval {
-        let base = closedLidPreferences.permissions.isEmpty ? 30.0 : ClosedLidService.pollSeconds
+        var base = closedLidPreferences.permissions.isEmpty ? 30.0 : ClosedLidService.pollSeconds
+        if let remaining = keepAwakeRemaining {
+            base = min(ClosedLidService.pollSeconds, remaining)
+        }
         guard let plan = batteryPlan else { return base }
         let remaining = plan.remainingSeconds
         if remaining > 60 { return min(base, remaining - 60) }
@@ -380,7 +408,7 @@ final class SleepEnforcer {
         pollTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self else { return }
-            if self.uptime() - self.lastFullSampleUptime >= 30 || self.latestInputs == nil {
+            if self.uptime() - self.lastFullSampleUptime >= 30 || self.latestInputs == nil || self.keepAwakeRemaining == 0 {
                 self.tick()
             } else if let inputs = self.latestInputs {
                 self.evaluate(inputs.refreshingBatteryAndInput(refreshAssertions: !self.closedLidPreferences.permissions.isEmpty), fullSample: false)
@@ -414,6 +442,7 @@ final class SleepEnforcer {
         Last capture wait reset: \(lastCaptureResetReason) at \(lastCaptureResetAt?.ISO8601Format() ?? "startup")
         Meeting: \(meetingActivity.rawValue); protected: \(isMeetingProtected); quiet time remaining: \(meetingQuietSecondsRemaining)s
         Lid: \(lidState.rawValue); permission count: \(closedLidPreferences.permissions.count); lease: \(closedLidLeaseSeconds)s
+        Keep-awake timer: \(keepAwakeRemaining.map { String($0) + "s" } ?? "off")
         Closed-lid: \(closedLidStatus ?? "idle"); helper: \(closedLidController.message)
         Decision: \(lastDecision)
         Last sleep request: \(lastSleepAttemptAt?.ISO8601Format() ?? "none"); failed: \(lastActuatorFailed)

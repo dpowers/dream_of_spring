@@ -26,6 +26,88 @@ struct ClosedLidTests {
             requestSleep: { sensors.sleepCalls += 1; return true })
     }
 
+    @Test func timerRenewsWithoutAppsAndReleasesAtDeadline() {
+        var requests: [Double] = []
+        let controller = ClosedLidController(disabled: false, transport: { seconds, onBattery, _, _, reply in
+            requests.append(seconds)
+            if seconds > 0 { #expect(onBattery) }
+            reply(true, "")
+        })
+        let sensors = TestSensors(inputs())
+        sensors.inputs.blockers = []
+        sensors.inputs.assertionsAvailable = false
+        sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: true)
+        let app = enforcer(sensors, controller: controller)
+        app.keepAwake(minutes: 1)
+        #expect(app.nextPollSeconds == ClosedLidService.pollSeconds)
+        #expect(controller.isActive)
+        sensors.inputs.lidState = .closed
+        sensors.uptime = 2
+        app.tick()
+        sensors.uptime = 59.5
+        app.tick()
+        #expect(app.nextPollSeconds == 0.5)
+        sensors.uptime = 60
+        app.tick()
+        #expect(requests == [10, 10, 0.5, 0])
+        #expect(!controller.isActive)
+        #expect(app.keepAwakeRemaining == nil)
+        #expect(app.nextPollSeconds == 30)
+        #expect(sensors.sleepCalls == 0)
+    }
+
+    @Test func timerVetoesOrdinarySleepAndRestartsFromSelection() {
+        let sensors = TestSensors(inputs())
+        let app = enforcer(sensors)
+        app.keepAwake(minutes: 2)
+        sensors.uptime = 100
+        app.keepAwake(minutes: 1)
+        app.keepAwake(minutes: 0)
+        app.keepAwake(minutes: 1441)
+        #expect(app.keepAwakeRemaining == 60)
+        sensors.uptime = 120
+        app.tick()
+        #expect(sensors.sleepCalls == 0)
+        sensors.uptime = 160
+        app.tick()
+        #expect(sensors.sleepCalls == 1)
+    }
+
+    @Test func cancellationPreservesIndependentPermissionAndSleepNowEndsTimer() {
+        let sensors = TestSensors(inputs())
+        let app = enforcer(sensors)
+        app.closedLidPreferences.set(ClosedLidPermission(), for: .bundleID("backup"))
+        app.keepAwake(minutes: 5)
+        app.cancelKeepAwake()
+        #expect(app.keepAwakeRemaining == nil)
+        #expect(app.closedLidLeaseSeconds == 10)
+        app.keepAwake(minutes: 5)
+        app.sleepNow()
+        #expect(sensors.sleepCalls == 1)
+        app.prepareForSleep()
+        app.didWake()
+        #expect(app.keepAwakeRemaining == nil)
+        #expect(app.closedLidLeaseSeconds == 0)
+    }
+
+    @Test func timerRespectsSensorAndBatteryLimits() {
+        let sensors = TestSensors(inputs())
+        sensors.inputs.idleSeconds = 55
+        sensors.inputs.battery = BatteryState(percentage: 5, isOnBatteryPower: true)
+        let app = enforcer(sensors)
+        sensors.inputs.lidState = .unavailable
+        app.keepAwake(minutes: 5)
+        #expect(app.closedLidLeaseSeconds == 0)
+        sensors.inputs.lidState = .closed
+        app.tick()
+        #expect(app.closedLidLeaseSeconds == 5)
+        sensors.uptime = 5
+        app.tick()
+        #expect(app.keepAwakeRemaining == nil)
+        #expect(app.closedLidLeaseSeconds == 0)
+        #expect(sensors.sleepCalls == 1)
+    }
+
     @Test func permissionsPersistWithoutUpgradingExistingWhitelistEntries() {
         let store = defaults()
         let id = AppIdentifier.bundleID("backup")

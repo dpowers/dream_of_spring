@@ -43,11 +43,11 @@ struct EnforcerReadings {
         result.humanInputCount = human.count
         result.humanIdleSeconds = human.idle
         result.idleSeconds = PowerInfo.userIdleSeconds()
+        result.lidState = PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable
         if refreshAssertions {
             let assertions = PowerInfo.assertionSnapshot()
             result.assertionsAvailable = assertions != nil
             result.blockers = assertions?.blockers ?? []
-            result.lidState = PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable
         }
         return result
     }

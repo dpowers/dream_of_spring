@@ -11,6 +11,20 @@ Normal enforcement respects the user's configured idle timeout. The menu also
 provides **Sleep Now**, which releases closed-lid protection before requesting
 sleep and suspends reactivation until the next hardware input.
 
+## Keep Awake with Lid Closed
+
+Choose a preset or **Custom…** (1–1440 minutes) to keep the Mac awake on
+external power or battery without an app assertion. Reopen the menu to check
+for **Keeping awake with lid closed** and the time left before closing the lid.
+Keep the Mac ventilated. A new selection restarts the timer from now.
+**Cancel Keep Awake** and expiry return control to normal sleep and app policies.
+**Sleep Now**, system sleep, quitting and an exhausted battery allowance end
+the timer. Battery and thermal safeguards still apply.
+
+The deadline uses the enforcer's monotonic clock and lives only in memory.
+The timer renews the same short helper lease every two seconds, capped at the
+remaining duration unless an app independently qualifies for protection.
+
 ## Closed-lid protection
 
 Under **App policies** (or a current blocker), enable **Allow keeping awake with

@@ -27,18 +27,29 @@ final class MenuContent: NSObject, NSMenuDelegate {
 
     private func populate(_ menu: NSMenu) {
         menu.addText(timerLine)
-        menu.addText(statusLine)
-        if !enforcer.closedLidPreferences.permissions.isEmpty, let status = enforcer.closedLidStatus {
+        if enforcer.keepAwakeRemaining == nil || enforcer.batteryWarningPlan != nil {
+            menu.addText(statusLine)
+        }
+        if let remaining = enforcer.keepAwakeRemaining {
+            let active = enforcer.closedLidController.isActive && enforcer.closedLidLeaseSeconds > 0
+            let state = active ? "Keeping awake with lid closed" : "Keep-awake timer (protection inactive)"
+            menu.addText("\(state) · \(format(seconds: remaining)) left")
+        }
+        if enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty,
+           !enforcer.closedLidController.hasFailure, let status = enforcer.closedLidStatus {
             menu.addText(status)
         }
         if enforcer.isCaptureProtected && enforcer.batteryIdleLimitSeconds == nil {
             menu.addText("Capture wait started by: \(enforcer.lastCaptureResetReason)")
         }
 
-        menu.addItem(.separator())
-        addBlockers(to: menu)
+        if !enforcer.blockers.isEmpty || enforcer.keepAwakeRemaining == nil {
+            menu.addItem(.separator())
+            addBlockers(to: menu)
+        }
 
         menu.addItem(.separator())
+        addKeepAwakeMenu(to: menu)
         if enforcer.isPaused {
             menu.addAction("Resume forced sleep") { [enforcer] in enforcer.resume() }
         } else {
@@ -136,6 +147,48 @@ final class MenuContent: NSObject, NSMenuDelegate {
         }
         guard let remaining else { return prefix + "no limit" }
         return prefix + "\(format(seconds: remaining)) left"
+    }
+
+    private func addKeepAwakeMenu(to menu: NSMenu) {
+        let running = enforcer.keepAwakeRemaining != nil
+        if running {
+            menu.addAction("Cancel Keep Awake") { [enforcer] in enforcer.cancelKeepAwake() }
+        }
+        let choices = menu.addSubmenu("Keep Awake with Lid Closed",
+                                      enabled: !enforcer.closedLidController.needsApproval)
+        if running { choices.addText("Restart timer from now") }
+        for minutes in [5, 15, 30, 60, 120, 240, 480] {
+            choices.addAction(SleepTimerSettings.label(minutes: minutes)) { [enforcer] in
+                enforcer.keepAwake(minutes: minutes)
+            }
+        }
+        choices.addAction("Custom…") { [weak self] in self?.chooseKeepAwakeDuration() }
+        choices.addItem(.separator())
+        choices.addText("Works on battery and external power.")
+        choices.addText("Battery protection can end the timer early.")
+        choices.addText("Keep the Mac ventilated. Check status before closing the lid.")
+    }
+
+    private func chooseKeepAwakeDuration() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Keep Awake with Lid Closed"
+        alert.informativeText = "Enter a duration in minutes (1–\(SleepTimerSettings.maximumMinutes))."
+        let field = NSTextField(string: "30")
+        field.setFrameSize(NSSize(width: 240, height: field.fittingSize.height))
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Start Timer")
+        alert.addButton(withTitle: "Cancel")
+        while alert.runModal() == .alertFirstButtonReturn {
+            if let minutes = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...SleepTimerSettings.maximumMinutes).contains(minutes) {
+                enforcer.keepAwake(minutes: minutes)
+                return
+            }
+            alert.informativeText = "Use a whole number from 1 to \(SleepTimerSettings.maximumMinutes) minutes."
+            NSSound.beep()
+        }
     }
 
     private func addBatteryMenu(to menu: NSMenu) {
