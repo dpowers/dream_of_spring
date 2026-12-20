@@ -50,6 +50,7 @@ final class SleepEnforcer {
     var captureQuietSecondsRemaining: TimeInterval { captureClearance.remainingSeconds }
     var meetingQuietSecondsRemaining: TimeInterval { meetingClearance.remainingSeconds }
     private(set) var lastCaptureResetReason = "App startup"
+    private(set) var lastCaptureReadFailed = false
     private(set) var lastCaptureResetAt: Date?
     private(set) var lastSampleAt: Date?
     private(set) var meetingActivity: ActivityState = .unknown
@@ -154,19 +155,6 @@ final class SleepEnforcer {
     /// Reserve the menu bar warning for an actual request that the helper can't honor.
     var closedLidNeedsAttention: Bool {
         closedLidLeaseSeconds > 0 && (!closedLidController.canUseHelper || closedLidController.hasFailure)
-    }
-
-    /// nil while idle: waiting for an allowed assertion is the normal state, not worth a menu line.
-    var closedLidStatus: String? {
-        if lidState == .unavailable { return "Keep Awake can’t detect the lid position." }
-        if closedLidSuspended { return "Closed-lid protection suspended until your next input" }
-        if battery == nil { return "Keep Awake needs a battery reading." }
-        // Active protection is shown on the "Keeping Mac awake" rows instead.
-        if closedLidController.isActive { return nil }
-        if closedLidLeaseSeconds > 0 {
-            return "Waiting for confirmation. Keep the lid open."
-        }
-        return nil
     }
 
     var effectiveSleepRemainingSeconds: TimeInterval? {
@@ -363,6 +351,7 @@ final class SleepEnforcer {
             if microphoneActivity != .inactive {
                 reasons.append(microphoneActivity == .active ? "Microphone was in use" : "Microphone status read failed")
             }
+            lastCaptureReadFailed = cameraActivity == .unknown || microphoneActivity == .unknown
             lastCaptureResetReason = reasons.joined(separator: " · ")
             lastCaptureResetAt = lastSampleAt
             Self.logger.notice("Capture quiet window reset: \(self.lastCaptureResetReason, privacy: .public)")

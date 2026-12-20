@@ -27,17 +27,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
     }
 
     private func populate(_ menu: NSMenu) {
-        let helper = enforcer.closedLidController
-        if helper.needsApproval {
-            addApprovalAction(to: menu, title: "Closed-lid protection is off — Open Settings…")
-            menu.addItem(.separator())
-        } else if !helper.canUseHelper {
-            menu.addWarningAction("Closed-lid protection unavailable — Retry Setup", subtitle: helper.message) {
-                helper.prepareSupport()
-                if helper.needsApproval { helper.openApprovalSettings() }
-            }
-            menu.addItem(.separator())
-        }
+        addHelperWarning(to: menu)
         addStatus(to: menu)
         if !enforcer.blockers.isEmpty || enforcer.keepAwakeRemaining == nil {
             menu.addItem(.separator())
@@ -79,7 +69,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         addBatteryMenu(to: menu)
         addSleepTimersMenu(to: menu)
-        if let failure = launchAtLogin.failure { menu.addText("⚠ \(failure)") }
+        if let failure = launchAtLogin.failure { addIssue(failure, to: menu) }
         if launchAtLogin.needsApproval {
             menu.addAction("Approve Launch at Login in System Settings…") { [launchAtLogin] in
                 launchAtLogin.openApprovalSettings()
@@ -91,41 +81,94 @@ final class MenuContent: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
         menu.addText("Version \(appVersion)")
-        menu.addAction("Copy Sleep Diagnostics") { [enforcer, launchAtLogin] in
-            let report = enforcer.diagnostics + "\n" + launchAtLogin.diagnostics
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(report, forType: .string)
-        }
+        menu.addAction("Copy Sleep Diagnostics") { [weak self] in self?.copyDiagnostics() }
         menu.addAction("Quit Dream Of Spring", keyEquivalent: "q") {
             NSApplication.shared.terminate(nil)
         }
     }
 
-    private func addStatus(to menu: NSMenu) {
-        menu.addText(timerLine)
-        if let failure = enforcer.sleepFailure {
-            menu.addText("⚠ \(failure)")
+    private func copyDiagnostics(issue: String? = nil) {
+        var report = enforcer.diagnostics + "\n" + launchAtLogin.diagnostics
+        if let issue { report += "\nMenu warning: \(issue)" }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+    }
+
+    /// Errors belong in the full-contrast title. Reserve the subtitle for the
+    /// action, and keep the original error if polling clears it before a click.
+    private func addIssue(_ message: String, to menu: NSMenu) {
+        menu.addWarningAction(message, subtitle: "Copy Sleep Diagnostics") { [weak self] in
+            self?.copyDiagnostics(issue: message)
         }
+    }
+
+    private func addHelperWarning(to menu: NSMenu) {
+        let helper = enforcer.closedLidController
+        if helper.needsApproval {
+            addApprovalAction(to: menu, title: "Closed-lid protection is off — Open Settings…")
+        } else if !helper.canUseHelper {
+            addSetupAction(to: menu)
+        } else if helper.hasFailure {
+            if enforcer.closedLidNeedsAttention {
+                menu.addWarningAction(helper.message, subtitle: "Retry Keep Awake") { [enforcer] in
+                    // Recheck current eligibility. Never restart an expired timer
+                    // or replay the old lease after a cancellation or recovery.
+                    guard helper.hasFailure, helper.canUseHelper, enforcer.closedLidNeedsAttention else { return }
+                    enforcer.tick()
+                }
+            } else {
+                addIssue(helper.message, to: menu)
+            }
+        } else {
+            return
+        }
+        menu.addItem(.separator())
+    }
+
+    private func addSetupAction(to menu: NSMenu) {
+        let helper = enforcer.closedLidController
+        menu.addWarningAction("Closed-lid protection unavailable — Retry Setup",
+                              subtitle: "If setup fails, reopen Dream Of Spring from Applications.") {
+            helper.prepareSupport()
+            if helper.needsApproval { helper.openApprovalSettings() }
+        }
+    }
+
+    private func addStatus(to menu: NSMenu) {
+        if enforcer.hasValidSettings {
+            menu.addText(timerLine)
+        } else {
+            addIssue("Can’t read the sleep timer. Forced sleep is on hold.", to: menu)
+        }
+        if let failure = enforcer.sleepFailure { addIssue(failure, to: menu) }
         if enforcer.batteryWarningPlan != nil || (enforcer.keepAwakeRemaining == nil && enforcer.sleepFailure == nil) {
-            menu.addText(statusLine)
+            switch statusLine {
+            case .info(let text): menu.addText(text)
+            case .issue(let message): addIssue(message, to: menu)
+            case nil: break
+            }
         }
         if let remaining = enforcer.keepAwakeRemaining {
             let active = enforcer.closedLidController.isActive && enforcer.closedLidLeaseSeconds > 0
-            let state = active ? "Keeping awake with lid closed" : "Keep-awake timer (protection inactive)"
+            let state = active ? "Keeping awake with lid closed" : "Keep-awake timer"
             menu.addText("\(state) · \(format(seconds: remaining)) left")
         }
         let helper = enforcer.closedLidController
-        if helper.canUseHelper {
-            if helper.hasFailure {
-                menu.addText("⚠ \(helper.message)")
-            } else if enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty,
-                      let status = enforcer.closedLidStatus {
-                menu.addText(status)
+        if helper.canUseHelper, !helper.hasFailure,
+           enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty {
+            if enforcer.lidState == .unavailable {
+                addIssue("Keep Awake can’t detect the lid position.", to: menu)
+            } else if enforcer.closedLidSuspended {
+                menu.addText("Closed-lid protection suspended until your next input")
+            } else if enforcer.battery == nil {
+                addIssue("Keep Awake needs a battery reading.", to: menu)
+            } else if !helper.isActive && enforcer.closedLidLeaseSeconds > 0 {
+                addIssue("Keep Awake is waiting for confirmation. Keep the lid open.", to: menu)
             }
         }
         if enforcer.batteryPreferences.isEnabled, enforcer.battery == nil,
            enforcer.lidState != .unavailable || enforcer.powerSource == "Battery Power" {
-            menu.addText("⚠ Battery protection is on hold. Can’t read the battery level.")
+            addIssue("Battery protection is on hold. Can’t read the battery level.", to: menu)
         }
     }
 
@@ -133,7 +176,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
     /// is overriding, and apps a policy currently lets keep the Mac awake.
     private func addBlockers(to menu: NSMenu) {
         guard enforcer.assertionsAvailable else {
-            menu.addText("⚠ Couldn’t check which apps are blocking sleep")
+            addIssue("Couldn’t check which apps are blocking sleep", to: menu)
             return
         }
         guard !enforcer.blockers.isEmpty else {
@@ -267,18 +310,18 @@ final class MenuContent: NSObject, NSMenuDelegate {
         let submenu = menu.addSubmenu("Sleep Timers")
         let helper = enforcer.closedLidController
         if let failure = timers.failure {
-            menu.addText("⚠ Check the last sleep timer change")
-            submenu.addText("⚠ \(failure)")
+            addIssue(failure, to: menu)
+            addIssue(failure, to: submenu)
         }
         if helper.needsApproval {
             addApprovalAction(to: submenu, title: "Enable sleep timer changes in Settings…")
         } else if !helper.canUseHelper {
-            submenu.addText(helper.message)
+            addSetupAction(to: submenu)
         } else if timers.isChanging {
             submenu.addText("Updating sleep timer…")
         }
         guard let settings = timers.settings else {
-            submenu.addText("Couldn’t read sleep timers. Reopen the menu to retry.")
+            addIssue("Couldn’t read sleep timers. Reopen the menu to retry.", to: submenu)
             return
         }
         if !submenu.items.isEmpty { submenu.addItem(.separator()) }
@@ -345,7 +388,6 @@ final class MenuContent: NSObject, NSMenuDelegate {
     }
 
     private var timerLine: String {
-        guard enforcer.hasValidSettings else { return "Sleep timer: unavailable" }
         let source = enforcer.powerSource.isEmpty ? "" : " (\(enforcer.powerSource))"
         if enforcer.configuredTimeoutSeconds == 0 {
             return "Sleep timer: Never\(source)"
@@ -353,11 +395,16 @@ final class MenuContent: NSObject, NSMenuDelegate {
         return "Sleep timer: \(format(seconds: enforcer.configuredTimeoutSeconds))\(source)"
     }
 
-    private var statusLine: String {
+    private enum StatusLine {
+        case info(String)
+        case issue(String)
+    }
+
+    private var statusLine: StatusLine? {
         // Battery wording only when its limit is what will actually trigger
         // sleep; otherwise the ordinary status below is the truthful one.
         if let plan = enforcer.batteryWarningPlan {
-            guard plan.remainingSeconds > 0 else { return "Battery limit reached for unattended use" }
+            guard plan.remainingSeconds > 0 else { return .info("Battery limit reached for unattended use") }
             let reason = switch plan.reason {
             case .approachingReserve:
                 "sleeping early to protect the \(Int(enforcer.batteryPreferences.reservePercentage))% reserve"
@@ -365,63 +412,61 @@ final class MenuContent: NSObject, NSMenuDelegate {
             case .lowBattery: "low battery"
             case .criticalBattery: "critical battery"
             }
-            return "Status: \(reason) — sleep in \(format(seconds: plan.remainingSeconds))"
+            return .info("Status: \(reason) — sleep in \(format(seconds: plan.remainingSeconds))")
         }
-        if enforcer.closedLidNeedsAttention {
-            return "Your Mac may sleep when you close the lid."
-        }
+        // The first item already explains the helper failure.
+        if enforcer.closedLidNeedsAttention { return nil }
         if enforcer.closedLidLeaseSeconds > 0 {
-            return "An allowed app is asking to keep your Mac awake"
+            return .info("An allowed app is asking to keep your Mac awake")
         }
         if enforcer.isPaused {
             if let until = enforcer.pausedUntil {
                 let remaining = max(0, until.timeIntervalSinceNow)
-                return "Status: paused (\(format(seconds: remaining)) left)"
+                return .info("Status: paused (\(format(seconds: remaining)) left)")
             }
-            return "Status: paused"
+            return .info("Status: paused")
         }
-        if !enforcer.hasValidSettings {
-            return "Can’t read power settings. Forced sleep is on hold."
-        }
+        guard enforcer.hasValidSettings else { return nil }
         if enforcer.configuredTimeoutSeconds == 0 {
-            return "Automatic sleep is set to Never"
+            return .info("Automatic sleep is set to Never")
         }
         if !enforcer.idleTimeAvailable {
-            return "Can’t measure idle time. Forced sleep is on hold."
+            return .issue("Can’t measure idle time. Forced sleep is on hold.")
         }
         if enforcer.meetingActivity == .active {
-            return "Status: call or screen sharing detected — won't force sleep"
+            return .info("Status: call or screen sharing detected — won't force sleep")
         }
         if enforcer.meetingActivity == .unknown {
-            return "Can’t check for calls or screen sharing. Forced sleep is on hold."
+            return .issue("Can’t check for calls or screen sharing. Forced sleep is on hold.")
         }
         if enforcer.cameraInUse || enforcer.microphoneInUse {
-            return "Status: \(captureDescription) in use — won't force sleep"
+            return .info("Status: \(captureDescription) in use — won't force sleep")
         }
         if enforcer.cameraActivity == .unknown || enforcer.microphoneActivity == .unknown {
             let device = enforcer.cameraActivity == .unknown
                 ? (enforcer.microphoneActivity == .unknown ? "camera or microphone" : "camera")
                 : "microphone"
-            return "Can’t check \(device) use. Forced sleep is on hold."
+            return .issue("Can’t check \(device) use. Forced sleep is on hold.")
         }
         if enforcer.isCaptureProtected {
             let remaining = format(seconds: enforcer.captureQuietSecondsRemaining)
-            return "\(enforcer.lastCaptureResetReason) · Safety wait · \(remaining) left"
+            let text = "\(enforcer.lastCaptureResetReason) · Safety wait · \(remaining) left"
+            return enforcer.lastCaptureReadFailed ? .issue(text) : .info(text)
         }
         if enforcer.isMeetingProtected {
-            return "Call safety wait · \(format(seconds: enforcer.meetingQuietSecondsRemaining)) left"
+            return .info("Call safety wait · \(format(seconds: enforcer.meetingQuietSecondsRemaining)) left")
         }
         guard let deadline = enforcer.sleepDeadlineSeconds else {
-            return "macOS controls when your Mac sleeps"
+            return .info("macOS controls when your Mac sleeps")
         }
         guard deadline.isFinite else {
-            return "An allowed app is keeping your Mac awake"
+            return .info("An allowed app is keeping your Mac awake")
         }
         let remaining = deadline - enforcer.idleSeconds
         if remaining > 0 {
-            return "Status: would force sleep in \(format(seconds: remaining))"
+            return .info("Status: would force sleep in \(format(seconds: remaining))")
         }
-        return "Status: forcing sleep"
+        return .info("Status: forcing sleep")
     }
 
     /// Stamped with the build date (YYYY-MM-DD) by the "Stamp version with

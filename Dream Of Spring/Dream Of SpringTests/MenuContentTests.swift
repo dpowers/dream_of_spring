@@ -35,6 +35,99 @@ struct MenuContentTests {
         func cleanUp() { UserDefaults.standard.removePersistentDomain(forName: suite) }
     }
 
+    @discardableResult
+    private func requireWarning(in menu: NSMenu, containing message: String) throws -> NSMenuItem {
+        let matches = menu.items.filter { $0.title.contains(message) }
+        try #require(matches.count == 1)
+        let item = matches[0]
+        #expect(item.isEnabled)
+        #expect(item.action != nil)
+        #expect(item.image != nil)
+        #expect(item.attributedTitle?.string == item.title)
+        return item
+    }
+
+    @Test func keepAwakeTimeoutIsTheFirstActionAndRetryKeepsTheOriginalDeadline() throws {
+        var requests: [Double] = []
+        let timeout = "Keep Awake timed out. Your Mac may sleep when you close the lid."
+        let helper = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            requests.append(seconds)
+            reply(requests.count > 1, timeout)
+        })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.enforcer.keepAwake(minutes: 1)
+        fixture.open()
+        let menu = fixture.content.menu
+        let warning = try requireWarning(in: menu, containing: "Your Mac may sleep")
+        #expect(menu.items.first === warning)
+        #expect(warning.title == timeout)
+        #expect(warning.subtitle == "Retry Keep Awake")
+        #expect(requests == [10])
+
+        fixture.sensors.uptime = 55
+        menu.performActionForItem(at: 0)
+        #expect(requests == [10, 5])
+        #expect(helper.isActive)
+        menu.performActionForItem(at: 0)
+        #expect(requests == [10, 5], "A stale menu action must not retry after recovery")
+        fixture.open()
+        #expect(!menu.items.contains { $0.title.contains("timed out") })
+        #expect(menu.item(withTitle: "Keeping awake with lid closed · 5 s left") != nil)
+        #expect(fixture.sensors.sleepCalls == 0)
+    }
+
+    @Test func failedReleaseDoesNotOfferToRestartKeepAwake() throws {
+        let helper = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            reply(seconds > 0, "Keep Awake timed out. Couldn’t confirm that normal sleep was restored.")
+        })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.enforcer.keepAwake(minutes: 1)
+        fixture.enforcer.cancelKeepAwake()
+        fixture.open()
+        let warning = try requireWarning(in: fixture.content.menu, containing: "normal sleep was restored")
+        #expect(fixture.content.menu.items.first === warning)
+        #expect(warning.subtitle == "Copy Sleep Diagnostics")
+    }
+
+    @Test func sensorAndLoginFailuresUseEnabledWarningTitles() throws {
+        let login = LaunchAtLogin(startAutomatically: false, readStatus: { .notRegistered },
+            register: { throw NSError(domain: "MenuContentTests", code: 1) })
+        login.toggle()
+        let fixture = Fixture(login: login)
+        defer { fixture.cleanUp() }
+        let menu = fixture.content.menu
+        fixture.sensors.inputs.settings = nil
+        fixture.enforcer.tick()
+        fixture.open()
+        try requireWarning(in: menu, containing: "Can’t read the sleep timer")
+        try requireWarning(in: menu, containing: "Couldn’t turn on Launch at Login")
+
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.microphoneActivity = .unknown
+        fixture.enforcer.tick()
+        fixture.open()
+        try requireWarning(in: menu, containing: "Can’t check microphone use")
+        fixture.sensors.inputs.microphoneActivity = .inactive
+        fixture.enforcer.tick()
+        fixture.open()
+        try requireWarning(in: menu, containing: "Microphone status read failed")
+
+        fixture.enforcer.keepAwake(minutes: 1)
+        fixture.open()
+        try requireWarning(in: menu, containing: "can’t detect the lid position")
+        fixture.sensors.inputs.lidState = .open
+        fixture.enforcer.tick()
+        fixture.open()
+        try requireWarning(in: menu, containing: "Keep Awake needs a battery reading")
+        try requireWarning(in: menu, containing: "Battery protection is on hold")
+    }
+
     @Test func menuRechecksBackgroundApprovalSeparatelyFromLaunchAtLogin() throws {
         @MainActor final class Services {
             var helper = SMAppService.Status.requiresApproval
@@ -92,7 +185,7 @@ struct MenuContentTests {
         fixture.open()
         #expect(menu.item(withTitle: settings) == nil)
         #expect(menu.items.first?.title.contains("Retry Setup") == true)
-        #expect(menu.items.first?.subtitle?.contains("Reopen Dream Of Spring") == true)
+        #expect(menu.items.first?.subtitle?.contains("reopen Dream Of Spring") == true)
         #expect(menu.item(withTitle: keepAwake)?.isEnabled == false)
         #expect(timerItem()?.isEnabled == false)
         #expect(menu.item(withTitle: "Sleep Now")?.isEnabled == true)
@@ -118,7 +211,7 @@ struct MenuContentTests {
         fixture.open()
         let menu = fixture.content.menu
         #expect(fixture.enforcer.closedLidNeedsAttention)
-        #expect(menu.item(withTitle: "Your Mac may sleep when you close the lid.") != nil)
+        try requireWarning(in: menu, containing: "Closed-lid protection is off")
         #expect(menu.item(withTitle: "Arq — ArqNoSleep · lid protection off") != nil)
         let timers = try #require(menu.item(withTitle: "Sleep Timers")?.submenu)
         let action = try #require(timers.items.firstIndex { $0.title.contains("Enable sleep timer changes") })
@@ -159,7 +252,7 @@ struct MenuContentTests {
         #expect(service.registrations == 1)
     }
 
-    @Test func failedReadDoesNotClaimNothingBlocksSleep() {
+    @Test func failedReadDoesNotClaimNothingBlocksSleep() throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
         fixture.sensors.inputs.assertionsAvailable = false
@@ -169,7 +262,8 @@ struct MenuContentTests {
         fixture.open()
         let menu = fixture.content.menu
         #expect(menu.item(withTitle: "Nothing is blocking sleep") == nil)
-        #expect(menu.items.contains { $0.title.contains("Couldn’t check which apps") })
+        try requireWarning(in: menu, containing: "Couldn’t check which apps")
+        try requireWarning(in: menu, containing: "Can’t check for calls")
         #expect(fixture.enforcer.diagnostics.contains("Blockers:\nunavailable"))
 
         fixture.sensors.inputs.assertionsAvailable = true
@@ -178,7 +272,7 @@ struct MenuContentTests {
         fixture.enforcer.tick()
         fixture.open()
         #expect(menu.item(withTitle: "Nothing is blocking sleep") != nil)
-        #expect(menu.items.contains { $0.title.contains("Can’t measure idle time") })
+        try requireWarning(in: menu, containing: "Can’t measure idle time")
         #expect(fixture.enforcer.diagnostics.contains("Idle: unavailable"))
     }
 
@@ -201,7 +295,7 @@ struct MenuContentTests {
         #expect(!showsWarning())
     }
 
-    @Test func failedSleepNowSurvivesIdlePollAndClearsOnSuccess() {
+    @Test func failedSleepNowSurvivesIdlePollAndClearsOnSuccess() throws {
         var succeeds = false
         let fixture = Fixture(sleepSucceeds: { succeeds })
         defer { fixture.cleanUp() }
@@ -209,7 +303,7 @@ struct MenuContentTests {
         fixture.enforcer.tick()
         fixture.open()
         let menu = fixture.content.menu
-        #expect(menu.items.contains { $0.title.contains("Sleep Now failed") })
+        try requireWarning(in: menu, containing: "Sleep Now failed")
         succeeds = true
         fixture.enforcer.sleepNow()
         fixture.open()
@@ -224,10 +318,10 @@ struct MenuContentTests {
         timers.set(minutes: 5, for: .ac)
         fixture.open()
         let menu = fixture.content.menu
-        #expect(menu.item(withTitle: "⚠ Check the last sleep timer change") != nil)
+        try requireWarning(in: menu, containing: "Couldn’t verify the new timer")
         let submenu = try #require(menu.item(withTitle: "Sleep Timers")?.submenu)
-        #expect(submenu.items.contains { $0.title.contains("Couldn’t verify the new timer") })
-        #expect(submenu.items.contains { $0.title.contains("Couldn’t read sleep timers") })
+        try requireWarning(in: submenu, containing: "Couldn’t verify the new timer")
+        try requireWarning(in: submenu, containing: "Couldn’t read sleep timers")
     }
 
     @Test func keepAwakeMenuShowsConfirmedProtectionAndCancels() throws {
@@ -245,7 +339,7 @@ struct MenuContentTests {
         let index = try #require(choices.items.firstIndex { $0.title == "15 min" })
         choices.performActionForItem(at: index)
         fixture.open()
-        #expect(menu.items.contains { $0.title.contains("protection inactive") })
+        try requireWarning(in: menu, containing: "waiting for confirmation")
         try #require(replies.count == 1)
         replies.removeFirst()(true, "")
         fixture.sensors.uptime = 1
