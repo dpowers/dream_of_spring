@@ -57,6 +57,18 @@ assertion. Startup does not automatically open Settings. The helper's
 the app by `scripts/build-lid-helper.sh` and signed before the enclosing app.
 Both XPC peers check the signing identity/team; the helper accepts only the
 console user's signed app and exposes fixed operations, not arbitrary commands.
+The final Developer ID signing step must explicitly set the helper identifier
+to `art.gardenplanner.Dream-Of-Spring.LidHelper`. Re-signing a standalone
+executable otherwise defaults to its filename. Packaging checks the XPC
+requirement on every architecture before notarization.
+
+If `launchctl print system/art.gardenplanner.Dream-Of-Spring.LidHelper` shows
+a stale signing identity after an update, quit Dream Of Spring and run
+`open "/Applications/Dream Of Spring.app" --args --repair-helper`. This
+removes an enabled registration before normal startup registers the installed
+helper. macOS may require renewed approval in Login Items. If approval is
+already pending, the command leaves the registration alone.
+
 Replacing the app does not stop the running root helper (launchd keeps the old
 process alive from the deleted file), so the helper polls its own executable's
 identity each second (`HelperUpdateMonitor`). Once a replacement has been stable

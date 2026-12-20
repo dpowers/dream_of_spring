@@ -78,6 +78,24 @@ final class ClosedLidController {
         if needsApproval { openSettings() }
     }
 
+    /// An approved registration can still point at an old build’s signing
+    /// requirements. Wait for removal before normal startup registers the
+    /// installed copy. Never reset a service awaiting user approval.
+    func resetRegistrationAtStartup(unregister: @MainActor () async throws -> Void = {
+        try await SMAppService.daemon(plistName: ClosedLidService.plistName).unregister()
+    }) async {
+        guard !disabled, transport == nil, readServiceStatus() == .enabled else { return }
+        do {
+            try await unregister()
+        } catch {
+            refreshSupport()
+            if !needsApproval {
+                hasFailure = true
+                message = "Couldn’t repair closed-lid access: \(error.localizedDescription)"
+            }
+        }
+    }
+
     private func refreshSupport() {
         guard !disabled, transport == nil else { return }
         let status = readServiceStatus()
@@ -141,7 +159,9 @@ final class ClosedLidController {
             self.connection?.invalidate()
             self.connection = nil
             self.complete(ticket: ticket, request: request, success: false,
-                detail: "Closed-lid helper did not respond; its protection expires automatically")
+                detail: request.seconds > 0
+                    ? "Keep Awake timed out. Your Mac may sleep when you close the lid."
+                    : "Keep Awake timed out. Couldn’t confirm that normal sleep was restored.")
         }
         let reply: Reply = { [weak self] success, detail in
             self?.complete(ticket: ticket, request: request, success: success, detail: detail)

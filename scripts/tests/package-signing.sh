@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Duplicate certificate names must not prevent signing the helper and app.
+# Verify the exported certificate selection and the helper's XPC identity.
 # All signing/build/notary commands are mocked; no keychain or network access.
 set -euo pipefail
 
@@ -41,6 +41,12 @@ case "$1" in
         printf 'exported certificate' > "${2#--extract-certificates=}0"
         ;;
     --force)
+        if [[ "${@: -1}" == */DreamOfSpringLidHelper ]]; then
+            [[ " $* " == *' --identifier art.gardenplanner.Dream-Of-Spring.LidHelper '* ]] || {
+                echo 'FAIL: helper must retain its service identifier when re-signed' >&2
+                exit 1
+            }
+        fi
         while [[ $# -gt 0 ]]; do
             if [[ "$1" == --sign ]]; then
                 [[ "$2" == "$EXPECTED_IDENTITY" ]] || {
@@ -54,7 +60,13 @@ case "$1" in
         done
         exit 1
         ;;
-    --verify) ;;
+    --verify)
+        if [[ "${@: -1}" == */DreamOfSpringLidHelper ]]; then
+            [[ "$*" == *'identifier "art.gardenplanner.Dream-Of-Spring.LidHelper"'* ]]
+            [[ "$*" == *'certificate leaf[subject.OU] = "TESTTEAM42"'* ]]
+            echo verified-helper >> "$SIGNING_LOG"
+        fi
+        ;;
     *) exit 1 ;;
 esac
 MOCK
@@ -86,7 +98,9 @@ if [[ "$status" != 73 ]] || ! grep -Fq notarization-reached "$WORK/output"; then
     echo "FAIL: packaging did not reach notarization (exit $status)" >&2
     exit 1
 fi
-[[ "$(wc -l < "$WORK/signing.log" | tr -d ' ')" == 2 ]]
+[[ "$(grep -c '^signed:' "$WORK/signing.log")" == 2 ]]
+grep -qx verified-helper "$WORK/signing.log"
 grep -q '/DreamOfSpringLidHelper$' "$WORK/signing.log"
 grep -q '/Dream Of Spring.app$' "$WORK/signing.log"
 echo 'PASS: helper and app use the exported certificate fingerprint despite duplicate names'
+echo 'PASS: helper is signed and verified with the required service identifier and team'

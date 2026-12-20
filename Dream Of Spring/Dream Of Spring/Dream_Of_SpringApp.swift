@@ -16,7 +16,19 @@ final class SleepApplicationDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let enforcer = SleepEnforcer(startAutomatically: !EnforcementRuntime.isDisabled,
+        let controller = ClosedLidController()
+        if ProcessInfo.processInfo.arguments.contains("--repair-helper") {
+            Task {
+                await controller.resetRegistrationAtStartup()
+                start(controller)
+            }
+        } else {
+            start(controller)
+        }
+    }
+
+    private func start(_ controller: ClosedLidController) {
+        let enforcer = SleepEnforcer(closedLidController: controller, startAutomatically: !EnforcementRuntime.isDisabled,
                                      requestSleep: { SleepActuator.sleepNow() })
         self.enforcer = enforcer
         let content = MenuContent(enforcer: enforcer, launchAtLogin: LaunchAtLogin())

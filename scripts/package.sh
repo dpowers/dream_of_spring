@@ -119,11 +119,17 @@ SIGNING_IDENTITY="$(shasum -a 1 "$STAGE/signing-cert-0" | awk '{print $1}')"
 # The daemon is built by a script rather than a nested Xcode target. Explicitly
 # re-sign it with the exported Developer ID and secure timestamp for notarization,
 # then reseal the app while preserving its exported entitlements.
-codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" \
-    "$EXPORTED_APP/Contents/MacOS/DreamOfSpringLidHelper"
+HELPER="$EXPORTED_APP/Contents/MacOS/DreamOfSpringLidHelper"
+HELPER_ID="art.gardenplanner.Dream-Of-Spring.LidHelper"
+# A standalone executable defaults to its filename when re-signed. Both
+# launchd and the app's XPC connection require the service identifier.
+codesign --force --options runtime --timestamp --identifier "$HELPER_ID" \
+    --sign "$SIGNING_IDENTITY" "$HELPER"
 codesign --force --timestamp --preserve-metadata=identifier,entitlements,requirements,flags,runtime \
     --sign "$SIGNING_IDENTITY" "$EXPORTED_APP"
 codesign --verify --deep --strict "$EXPORTED_APP"
+codesign --verify --strict --all-architectures \
+    -R="anchor apple generic and identifier \"$HELPER_ID\" and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$HELPER"
 
 NOTARY_ZIP="$STAGE/for-notarization.zip"
 echo "==> Zipping for notarization…"
