@@ -36,6 +36,8 @@ final class SleepEnforcer {
     private var automaticSleepWanted = false
     private var isTerminating = false
     private(set) var blockers: [Blocker] = []
+    var assertionsAvailable: Bool { latestInputs?.assertionsAvailable == true }
+    var idleTimeAvailable: Bool { latestInputs?.idleSeconds != nil }
     /// True when any process is capturing from the camera / microphone —
     /// a live call or recording. Battery reserve protection can override this.
     private(set) var cameraActivity: ActivityState = .unknown
@@ -57,10 +59,10 @@ final class SleepEnforcer {
     private(set) var lastDecision: EnforcerAction = .doNothing
     private(set) var lastSleepAttemptAt: Date?
     private var lastSleepAttemptUptime: TimeInterval?
-    /// `true` if the most recent actuator call failed. Cleared on success or
-    /// when no attempt has been made yet. Surfaced in the menu so a stuck
-    /// actuator isn't silently looping every cooldown interval.
-    private(set) var lastActuatorFailed: Bool = false
+    // A failed Sleep Now must stay visible even if there are no blockers.
+    // A failed release means we never sent the sleep request to macOS.
+    private(set) var sleepFailure: String?
+    private var failedManualSleep = false
     private(set) var isPaused: Bool = false
     private(set) var pausedUntil: Date?
 
@@ -151,14 +153,13 @@ final class SleepEnforcer {
 
     /// nil while idle: waiting for an allowed assertion is the normal state, not worth a menu line.
     var closedLidStatus: String? {
-        if closedLidController.hasFailure { return closedLidController.message }
-        if lidState == .unavailable { return "Closed-lid protection unavailable: no readable lid sensor" }
+        if lidState == .unavailable { return "Keep Awake can’t detect the lid position." }
         if closedLidSuspended { return "Closed-lid protection suspended until your next input" }
-        if battery == nil { return "Closed-lid protection unavailable: battery status unknown" }
+        if battery == nil { return "Keep Awake needs a battery reading." }
         // Active protection is shown on the "Keeping Mac awake" rows instead.
         if closedLidController.isActive { return nil }
         if closedLidLeaseSeconds > 0 {
-            return closedLidController.needsApproval ? closedLidController.message : "Waiting for closed-lid protection"
+            return "Waiting for confirmation. Keep the lid open."
         }
         return nil
     }
@@ -273,18 +274,28 @@ final class SleepEnforcer {
         closedLidController.releaseForSleep { [weak self] success, _ in
             guard let self else { return }
             self.sleepRequestPending = false
-            guard success, !self.isTerminating else { self.lastActuatorFailed = true; return }
+            guard !self.isTerminating else { return }
+            guard success else {
+                self.failedManualSleep = manual
+                self.sleepFailure = "Couldn’t finish turning off Keep Awake. Sleep wasn’t requested."
+                return
+            }
             let currentInput = self.startAutomatically ? PowerSafetyReadings.humanActivity().count : self.latestInputs?.humanInputCount
             // The helper round trip is asynchronous. Input or a changed policy
             // during it may have cancelled an automatic sleep deadline.
             if !manual && (currentInput != inputCount || !self.automaticSleepWanted) { return }
-            self.lastActuatorFailed = !self.requestSleep()
+            let accepted = self.requestSleep()
+            self.failedManualSleep = manual && !accepted
+            self.sleepFailure = accepted ? nil : (manual
+                ? "Sleep Now failed. Try again or copy sleep diagnostics."
+                : "Automatic sleep failed. Dream Of Spring will retry if still needed.")
             self.lastSleepAttemptAt = self.wallClock()
             self.lastSleepAttemptUptime = self.uptime()
         }
     }
 
     func prepareForSleep() {
+        sleepFailure = nil
         suspendClosedLidProtection()
         isSleeping = true
         pollTask?.cancel()
@@ -308,7 +319,8 @@ final class SleepEnforcer {
         }
 
         latestInputs = inputs
-        idleSeconds = inputs.idleSeconds
+        // Missing idle time must never advance the ordinary sleep deadline.
+        idleSeconds = inputs.idleSeconds ?? 0
         hasValidSettings = inputs.settings != nil
         configuredTimeoutSeconds = inputs.settings?.timeoutSeconds ?? 0
         powerSource = inputs.settings?.source ?? ""
@@ -341,12 +353,12 @@ final class SleepEnforcer {
         if fullSample && captureState != .inactive {
             var reasons: [String] = []
             if cameraActivity != .inactive {
-                reasons.append(cameraActivity == .active ? "Camera in use" : "Camera status read failed")
+                reasons.append(cameraActivity == .active ? "Camera was in use" : "Camera status read failed")
             }
             if microphoneActivity != .inactive {
-                reasons.append(microphoneActivity == .active ? "Microphone in use" : "Microphone status read failed")
+                reasons.append(microphoneActivity == .active ? "Microphone was in use" : "Microphone status read failed")
             }
-            lastCaptureResetReason = reasons.joined(separator: "; ")
+            lastCaptureResetReason = reasons.joined(separator: " · ")
             lastCaptureResetAt = lastSampleAt
             Self.logger.notice("Capture quiet window reset: \(self.lastCaptureResetReason, privacy: .public)")
         }
@@ -376,11 +388,11 @@ final class SleepEnforcer {
         if lastDecision == .requestSleep {
             Self.logger.info("Forcing sleep — idle=\(Int(self.idleSeconds), privacy: .public)s timeout=\(Int(self.configuredTimeoutSeconds), privacy: .public)s active-blockers=\(active.count, privacy: .public)")
             performSleepRequest()
-        } else if active.isEmpty && batteryPlan?.remainingSeconds != 0 {
+        } else if !failedManualSleep && active.isEmpty && batteryPlan?.remainingSeconds != 0 {
             // Nothing is keeping the Mac awake any more (user returned, or the
             // blocker released its assertion), so a prior failure is stale —
             // clear it rather than showing the warning until the next attempt.
-            lastActuatorFailed = false
+            sleepFailure = nil
         }
         warningController?.update(plan: batteryWarningPlan, battery: battery, reserve: batteryPreferences.reservePercentage)
         scheduleNextPoll()
@@ -436,18 +448,20 @@ final class SleepEnforcer {
         Reserve protection: \(batteryPreferences.isEnabled); target: \(batteryPreferences.reservePercentage)%
         Drain: \(batteryDrainPerHour.map { String($0) + " percentage points/hour" } ?? "estimating"); reason: \(batteryPlan?.reason.rawValue ?? "none")
         Human idle: \(batteryPlan?.idleSeconds ?? 0)s; battery time remaining: \(batteryPlan?.remainingSeconds ?? 0)s
-        Idle: \(idleSeconds)s; configured timeout: \(configuredTimeoutSeconds)s; enforcement deadline: \(deadline)s
+        Idle: \(idleTimeAvailable ? "\(idleSeconds)s" : "unavailable"); configured timeout: \(configuredTimeoutSeconds)s; enforcement deadline: \(deadline)s
         Camera: \(cameraActivity.rawValue); microphone: \(microphoneActivity.rawValue)
         Capture protected: \(isCaptureProtected); quiet time remaining: \(captureQuietSecondsRemaining)s
         Last capture wait reset: \(lastCaptureResetReason) at \(lastCaptureResetAt?.ISO8601Format() ?? "startup")
         Meeting: \(meetingActivity.rawValue); protected: \(isMeetingProtected); quiet time remaining: \(meetingQuietSecondsRemaining)s
         Lid: \(lidState.rawValue); permission count: \(closedLidPreferences.permissions.count); lease: \(closedLidLeaseSeconds)s
         Keep-awake timer: \(keepAwakeRemaining.map { String($0) + "s" } ?? "off")
-        Closed-lid: \(closedLidStatus ?? "idle"); helper: \(closedLidController.message)
+        Closed-lid protection active: \(closedLidController.isActive); helper: \(closedLidController.message)
+        Last timer change error: \(sleepTimers.failure ?? "none")
         Decision: \(lastDecision)
-        Last sleep request: \(lastSleepAttemptAt?.ISO8601Format() ?? "none"); failed: \(lastActuatorFailed)
+        Last request sent to macOS: \(lastSleepAttemptAt?.ISO8601Format() ?? "none")
+        Sleep error: \(sleepFailure ?? "none")
         Blockers:
-        \(blockerLines.isEmpty ? "none" : blockerLines)
+        \(assertionsAvailable ? (blockerLines.isEmpty ? "none" : blockerLines) : "unavailable")
         """
     }
 }

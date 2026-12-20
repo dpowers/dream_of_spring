@@ -57,7 +57,7 @@ struct ClosedLidSetupTests {
         controller.prepareSupport()
         #expect(controller.needsApproval)
         #expect(!controller.hasFailure)
-        #expect(controller.message == "macOS approval required for closed-lid access")
+        #expect(controller.message == "Allow Dream Of Spring to run in the background")
     }
 
     @Test func explicitRepairRemovesStaleRegistrationBeforeNormalSetup() async {

@@ -47,13 +47,21 @@ saved permissions, lightweight assertion/battery/input polling runs every two
 seconds; expensive power-settings and capture reads stay at thirty seconds.
 Check the menu for active protection before closing the lid.
 
-Actual lid-close suppression uses the privileged `LidHelper` daemon, registered
-automatically at normal app startup via `SMAppService`; there is no separate
-support switch. macOS still requires approval in System Settings → General →
-Login Items. The menu shows an approval action only while that system permission
-is pending, and picks up approval changes during polling even without an active
-assertion. Startup does not automatically open Settings. The helper's
-`BundleProgram` and Mach service plist are embedded in
+Dream Of Spring registers its privileged background helper at startup using
+`SMAppService`. In **System Settings → General → Login Items**, allow Dream
+Of Spring to run in the background to enable closed-lid protection and changes
+to sleep timers. Reading timers and requesting ordinary sleep work independently
+of that approval. **Launch at Login** is a separate, optional login item.
+
+The app checks both registrations when the menu opens and during polling.
+When approval is pending, the menu offers a shortcut to Login Items. Startup
+never opens Settings. An enabled registration alone does not confirm closed-lid
+protection. Wait for the helper to acknowledge the request before closing the
+lid. **Copy Sleep Diagnostics** includes sleep request errors, timer
+change errors and the login item state. Unavailable readings are distinct from a successful
+check that found no apps blocking sleep.
+
+The helper's `BundleProgram` and Mach service plist are embedded in
 the app by `scripts/build-lid-helper.sh` and signed before the enclosing app.
 Both XPC peers check the signing identity/team; the helper accepts only the
 console user's signed app and exposes fixed operations, not arbitrary commands.

@@ -94,10 +94,6 @@ enum PowerInfo {
         "NoDisplaySleepAssertion"
     ]
 
-    static func userIdleSeconds() -> TimeInterval {
-        PowerSafetyReadings.hidIdleSeconds() ?? 0
-    }
-
     /// Hardware event state excludes ordinary session-posted synthetic input.
     /// Counts avoid interpreting power-management idle resets as human input.
     /// No event tap, key contents, or input-monitoring permission is needed.

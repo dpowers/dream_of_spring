@@ -6,7 +6,15 @@ import os
 @MainActor
 @Observable
 final class LaunchAtLogin {
-    private(set) var isEnabled: Bool = false
+    private var status: SMAppService.Status = .notRegistered
+    var isEnabled: Bool { status == .enabled }
+    var needsApproval: Bool { status == .requiresApproval }
+    private(set) var failure: String?
+
+    var diagnostics: String {
+        let state = needsApproval ? "awaiting approval" : (isEnabled ? "on" : "off")
+        return "Launch at Login: \(state); error: \(failure ?? "none")"
+    }
 
     private static let logger = Logger(subsystem: "art.gardenplanner.dream-of-spring", category: "launch-at-login")
     private static let pollInterval: Duration = .seconds(30)
@@ -41,18 +49,26 @@ final class LaunchAtLogin {
     }
 
     func refresh() {
-        // Guard against same-value writes — @Observable fires observers on
-        // every assignment, not just changes, and we don't want every 30 s
-        // refresh to trigger a SwiftUI re-render when nothing actually moved.
-        let current = readStatus() == .enabled
-        if current != isEnabled {
-            isEnabled = current
+        let current = readStatus()
+        if status != current {
+            status = current
+            failure = nil
         }
     }
 
+    /// A menu opened while approval was pending may outlive that state.
+    /// Never turn a request to open Settings into a request to unregister.
+    func openApprovalSettings() {
+        refresh()
+        if needsApproval { openSettings() }
+    }
+
     func toggle() {
+        refresh()
+        let wasEnabled = isEnabled
+        failure = nil
         do {
-            switch readStatus() {
+            switch status {
             case .enabled:
                 try unregister()
             case .requiresApproval:
@@ -65,9 +81,15 @@ final class LaunchAtLogin {
         } catch {
             Self.logger.error("Launch-at-login toggle failed: \(error.localizedDescription, privacy: .public)")
         }
-        if readStatus() == .requiresApproval {
-            openSettings()
-        }
+        // Registration can throw even when macOS has accepted the request
+        // and is waiting for approval. Show the resulting state.
         refresh()
+        if needsApproval {
+            openSettings()
+        } else if isEnabled == wasEnabled {
+            failure = wasEnabled
+                ? "Couldn’t turn off Launch at Login. Check Login Items in System Settings."
+                : "Couldn’t turn on Launch at Login. Check Login Items in System Settings."
+        }
     }
 }

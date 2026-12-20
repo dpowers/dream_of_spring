@@ -5,7 +5,7 @@
 import Foundation
 
 struct EnforcerReadings {
-    var idleSeconds: TimeInterval
+    var idleSeconds: TimeInterval?
     var settings: PowerSettings?
     var blockers: [Blocker]
     var cameraActivity: ActivityState = .inactive
@@ -26,7 +26,7 @@ struct EnforcerReadings {
         let battery = PowerInfo.batteryState()
         let human = PowerInfo.humanActivity()
         // Read idle last so the pmset subprocess cannot leave an old HID sample.
-        return Self(idleSeconds: PowerInfo.userIdleSeconds(), settings: settings,
+        return Self(idleSeconds: PowerSafetyReadings.hidIdleSeconds(), settings: settings,
                     blockers: assertions?.blockers ?? [], cameraActivity: camera,
                     microphoneActivity: microphone, meetingActivity: meeting, battery: battery,
                     humanInputCount: human.count, humanIdleSeconds: human.idle,
@@ -42,7 +42,7 @@ struct EnforcerReadings {
         let human = PowerInfo.humanActivity()
         result.humanInputCount = human.count
         result.humanIdleSeconds = human.idle
-        result.idleSeconds = PowerInfo.userIdleSeconds()
+        result.idleSeconds = PowerSafetyReadings.hidIdleSeconds()
         result.lidState = PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable
         if refreshAssertions {
             let assertions = PowerInfo.assertionSnapshot()

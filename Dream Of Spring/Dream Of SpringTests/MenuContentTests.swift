@@ -17,21 +17,151 @@ struct MenuContentTests {
         let enforcer: SleepEnforcer
         let content: MenuContent
 
-        init(controller: ClosedLidController? = nil) {
+        init(controller: ClosedLidController? = nil, timers: SleepTimerController? = nil,
+             login: LaunchAtLogin? = nil, sleepSucceeds: @escaping () -> Bool = { true }) {
             let defaults = UserDefaults(suiteName: suite)!
             let sensors = sensors
             enforcer = SleepEnforcer(whitelist: Whitelist(defaults: defaults),
                 batteryPreferences: BatteryPreferences(defaults: defaults),
                 closedLidPreferences: ClosedLidPreferences(defaults: defaults),
-                closedLidController: controller, startAutomatically: false, uptime: { sensors.uptime },
-                readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return true })
+                closedLidController: controller, sleepTimers: timers, startAutomatically: false, uptime: { sensors.uptime },
+                readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return sleepSucceeds() })
             content = MenuContent(enforcer: enforcer,
-                launchAtLogin: LaunchAtLogin(startAutomatically: false, readStatus: { .notRegistered }))
+                launchAtLogin: login ?? LaunchAtLogin(startAutomatically: false, readStatus: { .notRegistered }))
             enforcer.tick()
         }
 
         func open() { content.menuWillOpen(content.menu) }
         func cleanUp() { UserDefaults.standard.removePersistentDomain(forName: suite) }
+    }
+
+    @Test func menuRechecksBackgroundApprovalSeparatelyFromLaunchAtLogin() throws {
+        @MainActor final class Services {
+            var helper = SMAppService.Status.requiresApproval
+            var login = SMAppService.Status.enabled
+            var opens = 0
+        }
+        let services = Services()
+        let helper = ClosedLidController(disabled: false, readServiceStatus: { services.helper },
+            registerService: { Issue.record("Opening the menu must never register services") },
+            openSettings: { services.opens += 1 })
+        let timers = SleepTimerController(disabled: true, readSettings: {
+            SleepTimerSettings(timers: [.ac: .init(systemMinutes: 5)])
+        })
+        let login = LaunchAtLogin(startAutomatically: false, readStatus: { services.login },
+            unregister: { Issue.record("Approval action should never disable Launch at Login") },
+            openSettings: { services.opens += 1 })
+        let fixture = Fixture(controller: helper, timers: timers, login: login)
+        defer { fixture.cleanUp() }
+        let menu = fixture.content.menu
+        let settings = "Open Login Items in System Settings…"
+        let keepAwake = "Keep Awake with Lid Closed"
+        func timerItem() -> NSMenuItem? {
+            menu.item(withTitle: "Sleep Timers")?.submenu?.item(withTitle: "On power adapter: 5 min")
+        }
+
+        fixture.open()
+        #expect(services.opens == 0)
+        #expect(menu.item(withTitle: "Launch at Login")?.state == .on)
+        #expect(menu.item(withTitle: keepAwake)?.isEnabled == false)
+        #expect(timerItem()?.isEnabled == false)
+        #expect(menu.items.contains { $0.title.contains("Closed-lid protection and sleep timer changes") })
+        let action = try #require(menu.items.firstIndex { $0.title == settings })
+        menu.performActionForItem(at: action)
+        #expect(services.opens == 1)
+
+        services.helper = .enabled
+        services.login = .requiresApproval
+        fixture.open()
+        #expect(menu.item(withTitle: settings) == nil)
+        #expect(menu.item(withTitle: "Approve Launch at Login in System Settings…") != nil)
+        #expect(menu.item(withTitle: keepAwake)?.isEnabled == true)
+        #expect(timerItem()?.isEnabled == true)
+
+        services.login = .enabled
+        let approveLogin = try #require(menu.items.firstIndex { $0.title.hasPrefix("Approve Launch") })
+        menu.performActionForItem(at: approveLogin)
+        #expect(services.opens == 1)
+
+        services.helper = .notFound
+        fixture.open()
+        #expect(menu.item(withTitle: settings) == nil)
+        #expect(menu.items.contains { $0.title.contains("Reopen Dream Of Spring") })
+        #expect(menu.item(withTitle: keepAwake)?.isEnabled == false)
+        #expect(timerItem()?.isEnabled == false)
+        #expect(menu.item(withTitle: "Sleep Now")?.isEnabled == true)
+        #expect(fixture.sensors.sleepCalls == 0)
+    }
+
+    @Test func failedReadDoesNotClaimNothingBlocksSleep() {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        fixture.sensors.inputs.assertionsAvailable = false
+        fixture.sensors.inputs.meetingActivity = .unknown
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.enforcer.tick()
+        fixture.open()
+        let menu = fixture.content.menu
+        #expect(menu.item(withTitle: "Nothing is blocking sleep") == nil)
+        #expect(menu.items.contains { $0.title.contains("Couldn’t check which apps") })
+        #expect(fixture.enforcer.diagnostics.contains("Blockers:\nunavailable"))
+
+        fixture.sensors.inputs.assertionsAvailable = true
+        fixture.sensors.inputs.meetingActivity = .inactive
+        fixture.sensors.inputs.idleSeconds = nil
+        fixture.enforcer.tick()
+        fixture.open()
+        #expect(menu.item(withTitle: "Nothing is blocking sleep") != nil)
+        #expect(menu.items.contains { $0.title.contains("Can’t measure idle time") })
+        #expect(fixture.enforcer.diagnostics.contains("Idle: unavailable"))
+    }
+
+    @Test func missingBatteryReadingWarnsOnlyWhenBatteryProtectionApplies() {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let menu = fixture.content.menu
+        func showsWarning() -> Bool {
+            fixture.enforcer.tick()
+            fixture.open()
+            return menu.items.contains { $0.title.contains("Battery protection is on hold") }
+        }
+        #expect(!showsWarning(), "A desktop may have neither a lid nor a battery")
+        fixture.sensors.inputs.lidState = .open
+        #expect(showsWarning())
+        fixture.enforcer.batteryPreferences.isEnabled = false
+        #expect(!showsWarning())
+        fixture.enforcer.batteryPreferences.isEnabled = true
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: true)
+        #expect(!showsWarning())
+    }
+
+    @Test func failedSleepNowSurvivesIdlePollAndClearsOnSuccess() {
+        var succeeds = false
+        let fixture = Fixture(sleepSucceeds: { succeeds })
+        defer { fixture.cleanUp() }
+        fixture.enforcer.sleepNow()
+        fixture.enforcer.tick()
+        fixture.open()
+        let menu = fixture.content.menu
+        #expect(menu.items.contains { $0.title.contains("Sleep Now failed") })
+        succeeds = true
+        fixture.enforcer.sleepNow()
+        fixture.open()
+        #expect(!menu.items.contains { $0.title.contains("Sleep Now failed") })
+    }
+
+    @Test func failedTimerWriteRemainsVisibleWhenReadingTimersAlsoFails() throws {
+        let timers = SleepTimerController(disabled: true, readSettings: { nil },
+            transport: { _, _, reply in reply(false, "Couldn’t verify the new timer") })
+        let fixture = Fixture(timers: timers)
+        defer { fixture.cleanUp() }
+        timers.set(minutes: 5, for: .ac)
+        fixture.open()
+        let menu = fixture.content.menu
+        #expect(menu.item(withTitle: "⚠ Check the last sleep timer change") != nil)
+        let submenu = try #require(menu.item(withTitle: "Sleep Timers")?.submenu)
+        #expect(submenu.items.contains { $0.title.contains("Couldn’t verify the new timer") })
+        #expect(submenu.items.contains { $0.title.contains("Couldn’t read sleep timers") })
     }
 
     @Test func keepAwakeMenuShowsConfirmedProtectionAndCancels() throws {

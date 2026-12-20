@@ -87,23 +87,26 @@ private final class Guardian {
 
     var now: TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 }
 
-    func permitted() -> Bool {
+    func protectionIssue() -> String? {
         let battery = PowerSafetyReadings.batteryState()
         let events = PowerSafetyReadings.humanActivity()
         let human = PowerSafetyReadings.daemonActivity(count: events.count, eventIdle: events.idle,
             registryIdle: PowerSafetyReadings.hidIdleSeconds())
         protection.update(battery: battery, idle: human.idle, inputCount: human.count,
             now: now, enabled: protectBattery, reserve: reserve)
-        guard let battery, PowerSafetyReadings.lidIsClosed() != nil,
-              battery.isOnBatteryPower == batteryPowerAtRenewal,
-              ProcessInfo.processInfo.thermalState != .critical else { return false }
-        return (!battery.isOnBatteryPower || allowOnBattery) && protection.plan?.remainingSeconds != 0
+        guard let battery else { return "Keep Awake needs a battery reading." }
+        guard PowerSafetyReadings.lidIsClosed() != nil else { return "Keep Awake can’t detect the lid position." }
+        guard battery.isOnBatteryPower == batteryPowerAtRenewal else { return "Power source changed. Keep Awake will check again." }
+        guard ProcessInfo.processInfo.thermalState != .critical else { return "Keep Awake stopped. Let your Mac cool down." }
+        guard !battery.isOnBatteryPower || allowOnBattery else { return "Connect power to use Keep Awake with this app." }
+        guard protection.plan?.remainingSeconds != 0 else { return "Battery protection stopped Keep Awake." }
+        return nil
     }
 
     func update(client: UUID, seconds: Double, allowOnBattery: Bool, protectBattery: Bool, reserve: Double,
                 reply: @escaping (Bool, String) -> Void) {
         guard owner == nil || owner == client else {
-            reply(false, "Another Dream Of Spring instance owns closed-lid protection")
+            reply(false, "Another copy of Dream Of Spring controls Keep Awake. Quit the other copy.")
             return
         }
         if seconds <= 0 || !seconds.isFinite {
@@ -116,9 +119,8 @@ private final class Guardian {
         self.protectBattery = protectBattery
         self.reserve = reserve.isFinite ? min(30, max(15, reserve)) : 20
         batteryPowerAtRenewal = PowerSafetyReadings.batteryState()?.isOnBatteryPower
-        guard permitted() else {
-            _ = lease.release()
-            reply(false, "Power, battery or thermal conditions do not permit closed-lid protection")
+        if let issue = protectionIssue() {
+            reply(false, lease.release() ? issue : lease.error)
             return
         }
         let duration = min(seconds, protection.plan?.remainingSeconds ?? .infinity)
@@ -135,7 +137,7 @@ private final class Guardian {
     func tick() {
         restartIfUpdated()
         guard lease.ownsOverride else { return }
-        if !lease.expire(now: now, permitted: permitted()) {
+        if !lease.expire(now: now, permitted: protectionIssue() == nil) {
             logger.error("Sleep recovery failed: \(self.lease.error, privacy: .public)")
         }
         if !lease.ownsOverride { owner = nil }
@@ -175,12 +177,12 @@ private final class Client: NSObject, ClosedLidServiceProtocol {
                 return
             }
             guard pmset(arguments) != nil else {
-                reply(false, "macOS rejected the sleep timer change")
+                reply(false, "Couldn’t set the sleep timer. Check its value and try again.")
                 return
             }
             guard let output = pmset(["-g", "custom"]),
                   SleepTimerSettings.parse(custom: output)?.timers[source]?.systemMinutes == minutes else {
-                reply(false, "macOS did not apply the sleep timer change")
+                reply(false, "Couldn’t verify the new sleep timer. Check its value and try again.")
                 return
             }
             logger.notice("Set \(source.label, privacy: .public) sleep timer to \(minutes, privacy: .public) min")

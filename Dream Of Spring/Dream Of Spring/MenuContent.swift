@@ -20,29 +20,14 @@ final class MenuContent: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         launchAtLogin.refresh()
+        enforcer.closedLidController.refreshSupport()
         enforcer.sleepTimers.refresh()
         menu.removeAllItems()
         populate(menu)
     }
 
     private func populate(_ menu: NSMenu) {
-        menu.addText(timerLine)
-        if enforcer.keepAwakeRemaining == nil || enforcer.batteryWarningPlan != nil {
-            menu.addText(statusLine)
-        }
-        if let remaining = enforcer.keepAwakeRemaining {
-            let active = enforcer.closedLidController.isActive && enforcer.closedLidLeaseSeconds > 0
-            let state = active ? "Keeping awake with lid closed" : "Keep-awake timer (protection inactive)"
-            menu.addText("\(state) · \(format(seconds: remaining)) left")
-        }
-        if enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty,
-           !enforcer.closedLidController.hasFailure, let status = enforcer.closedLidStatus {
-            menu.addText(status)
-        }
-        if enforcer.isCaptureProtected && enforcer.batteryIdleLimitSeconds == nil {
-            menu.addText("Capture wait started by: \(enforcer.lastCaptureResetReason)")
-        }
-
+        addStatus(to: menu)
         if !enforcer.blockers.isEmpty || enforcer.keepAwakeRemaining == nil {
             menu.addItem(.separator())
             addBlockers(to: menu)
@@ -78,35 +63,70 @@ final class MenuContent: NSObject, NSMenuDelegate {
             self?.addAppToWhitelistFromPicker()
         }
 
-        if enforcer.closedLidController.needsApproval {
-            menu.addAction("Approve closed-lid access in System Settings…") { [enforcer] in
-                enforcer.closedLidController.openApprovalSettings()
-            }
-        } else if enforcer.closedLidController.hasFailure {
-            menu.addText(enforcer.closedLidController.message)
-        }
         menu.addAction("Sleep Now") { [enforcer] in enforcer.sleepNow() }
 
         menu.addItem(.separator())
         addBatteryMenu(to: menu)
         addSleepTimersMenu(to: menu)
-        menu.addAction("Launch at Login", checked: launchAtLogin.isEnabled) { [launchAtLogin] in
-            launchAtLogin.toggle()
+        if let failure = launchAtLogin.failure { menu.addText("⚠ \(failure)") }
+        if launchAtLogin.needsApproval {
+            menu.addAction("Approve Launch at Login in System Settings…") { [launchAtLogin] in
+                launchAtLogin.openApprovalSettings()
+            }
+        } else {
+            menu.addAction("Launch at Login", checked: launchAtLogin.isEnabled) { [launchAtLogin] in
+                launchAtLogin.toggle()
+            }
         }
         menu.addItem(.separator())
         menu.addText("Version \(appVersion)")
-        menu.addAction("Copy Sleep Diagnostics") { [enforcer] in
+        menu.addAction("Copy Sleep Diagnostics") { [enforcer, launchAtLogin] in
+            let report = enforcer.diagnostics + "\n" + launchAtLogin.diagnostics
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(enforcer.diagnostics, forType: .string)
+            NSPasteboard.general.setString(report, forType: .string)
         }
         menu.addAction("Quit Dream Of Spring", keyEquivalent: "q") {
             NSApplication.shared.terminate(nil)
         }
     }
 
+    private func addStatus(to menu: NSMenu) {
+        menu.addText(timerLine)
+        if let failure = enforcer.sleepFailure {
+            menu.addText("⚠ \(failure)")
+        }
+        if enforcer.batteryWarningPlan != nil || (enforcer.keepAwakeRemaining == nil && enforcer.sleepFailure == nil) {
+            menu.addText(statusLine)
+        }
+        if let remaining = enforcer.keepAwakeRemaining {
+            let active = enforcer.closedLidController.isActive && enforcer.closedLidLeaseSeconds > 0
+            let state = active ? "Keeping awake with lid closed" : "Keep-awake timer (protection inactive)"
+            menu.addText("\(state) · \(format(seconds: remaining)) left")
+        }
+        let helper = enforcer.closedLidController
+        if !helper.canUseHelper {
+            menu.addText("⚠ Closed-lid protection and sleep timer changes are unavailable")
+            menu.addText(helper.message)
+            if helper.needsApproval { addApprovalAction(to: menu) }
+        } else if helper.hasFailure {
+            menu.addText("⚠ \(helper.message)")
+        } else if enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty,
+                  let status = enforcer.closedLidStatus {
+            menu.addText(status)
+        }
+        if enforcer.batteryPreferences.isEnabled, enforcer.battery == nil,
+           enforcer.lidState != .unavailable || enforcer.powerSource == "Battery Power" {
+            menu.addText("⚠ Battery protection is on hold. Can’t read the battery level.")
+        }
+    }
+
     /// Two groups instead of per-row icons: apps whose requests Dream Of Spring
     /// is overriding, and apps a policy currently lets keep the Mac awake.
     private func addBlockers(to menu: NSMenu) {
+        guard enforcer.assertionsAvailable else {
+            menu.addText("⚠ Couldn’t check which apps are blocking sleep")
+            return
+        }
         guard !enforcer.blockers.isEmpty else {
             menu.addText("Nothing is blocking sleep")
             return
@@ -142,11 +162,17 @@ final class MenuContent: NSObject, NSMenuDelegate {
         guard case .keepingAwake(let remaining, let reason) = status else { return nil }
         let prefix = switch reason {
         case .alwaysAllowed, .allowedUpTo: ""
-        case .closedLid: "lid-closed permission, "
+        case .closedLid: enforcer.closedLidController.isActive ? "closed-lid protection active, " : "lid protection unconfirmed, "
         case .notEnforced: "not enforced, "
         }
         guard let remaining else { return prefix + "no limit" }
         return prefix + "\(format(seconds: remaining)) left"
+    }
+
+    private func addApprovalAction(to menu: NSMenu) {
+        menu.addAction("Open Login Items in System Settings…") { [enforcer] in
+            enforcer.closedLidController.openApprovalSettings()
+        }
     }
 
     private func addKeepAwakeMenu(to menu: NSMenu) {
@@ -155,7 +181,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
             menu.addAction("Cancel Keep Awake") { [enforcer] in enforcer.cancelKeepAwake() }
         }
         let choices = menu.addSubmenu("Keep Awake with Lid Closed",
-                                      enabled: !enforcer.closedLidController.needsApproval)
+                                      enabled: enforcer.closedLidController.canUseHelper)
         if running { choices.addText("Restart timer from now") }
         for minutes in [5, 15, 30, 60, 120, 240, 480] {
             choices.addAction(SleepTimerSettings.label(minutes: minutes)) { [enforcer] in
@@ -227,12 +253,25 @@ final class MenuContent: NSObject, NSMenuDelegate {
     private func addSleepTimersMenu(to menu: NSMenu) {
         let timers = enforcer.sleepTimers
         let submenu = menu.addSubmenu("Sleep Timers")
+        let helper = enforcer.closedLidController
+        if let failure = timers.failure {
+            menu.addText("⚠ Check the last sleep timer change")
+            submenu.addText("⚠ \(failure)")
+        }
+        if helper.needsApproval {
+            submenu.addText("Allow background activity to change sleep timers")
+            addApprovalAction(to: submenu)
+        } else if !helper.canUseHelper {
+            submenu.addText(helper.message)
+        } else if timers.isChanging {
+            submenu.addText("Updating sleep timer…")
+        }
         guard let settings = timers.settings else {
-            submenu.addText("Sleep timers unavailable")
+            submenu.addText("Couldn’t read sleep timers. Reopen the menu to retry.")
             return
         }
-        let helper = enforcer.closedLidController
-        let canChange = !helper.needsApproval && !timers.isChanging
+        if !submenu.items.isEmpty { submenu.addItem(.separator()) }
+        let canChange = helper.canUseHelper && !timers.isChanging
         for source in SleepTimerSource.allCases {
             guard let current = settings.timers[source]?.systemMinutes else { continue }
             let options = menuOptions(including: current)
@@ -243,13 +282,6 @@ final class MenuContent: NSObject, NSMenuDelegate {
                     enforcer.setSleepTimer(minutes: minutes, for: source)
                 }
             }
-        }
-        if helper.needsApproval {
-            submenu.addItem(.separator())
-            submenu.addText("Changing timers requires approval in System Settings → Login Items")
-        } else if let failure = timers.failure {
-            submenu.addItem(.separator())
-            submenu.addText("⚠ \(failure)")
         }
     }
 
@@ -280,7 +312,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
                     for: identifier, replacing: alternateIdentifiers)
                 enforcer.closedLidSettingsChanged()
             }
-            policyMenu.addText("While this program holds a system-sleep assertion.")
+            policyMenu.addText("Only while this app asks macOS to stay awake.")
             policyMenu.addText("Battery protection still applies.")
         }
         policyMenu.addItem(.separator())
@@ -314,10 +346,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
         // Battery wording only when its limit is what will actually trigger
         // sleep; otherwise the ordinary status below is the truthful one.
         if let plan = enforcer.batteryWarningPlan {
-            if enforcer.lastActuatorFailed {
-                return "Status: ⚠ last sleep attempt failed (see Console.app)"
-            }
-            guard plan.remainingSeconds > 0 else { return "Status: battery protection — requesting sleep" }
+            guard plan.remainingSeconds > 0 else { return "Battery limit reached for unattended use" }
             let reason = switch plan.reason {
             case .approachingReserve:
                 "sleeping early to protect the \(Int(enforcer.batteryPreferences.reservePercentage))% reserve"
@@ -327,11 +356,8 @@ final class MenuContent: NSObject, NSMenuDelegate {
             }
             return "Status: \(reason) — sleep in \(format(seconds: plan.remainingSeconds))"
         }
-        // Paused / dormant / on-a-call are the truthful state when the
-        // enforcer isn't acting, so they take priority over a (possibly
-        // stale) failure flag.
         if enforcer.closedLidLeaseSeconds > 0 {
-            return "Status: allowed app is requesting continued background work"
+            return "An allowed app is asking to keep your Mac awake"
         }
         if enforcer.isPaused {
             if let until = enforcer.pausedUntil {
@@ -341,37 +367,41 @@ final class MenuContent: NSObject, NSMenuDelegate {
             return "Status: paused"
         }
         if !enforcer.hasValidSettings {
-            return "Status: waiting for current power settings — won't force sleep"
+            return "Can’t read power settings. Forced sleep is on hold."
         }
         if enforcer.configuredTimeoutSeconds == 0 {
-            return "Status: dormant (sleep set to Never)"
+            return "Automatic sleep is set to Never"
+        }
+        if !enforcer.idleTimeAvailable {
+            return "Can’t measure idle time. Forced sleep is on hold."
         }
         if enforcer.meetingActivity == .active {
             return "Status: call or screen sharing detected — won't force sleep"
         }
         if enforcer.meetingActivity == .unknown {
-            return "Status: meeting activity unavailable — won't force sleep"
+            return "Can’t check for calls or screen sharing. Forced sleep is on hold."
         }
         if enforcer.cameraInUse || enforcer.microphoneInUse {
             return "Status: \(captureDescription) in use — won't force sleep"
         }
         if enforcer.cameraActivity == .unknown || enforcer.microphoneActivity == .unknown {
-            return "Status: capture activity unavailable — won't force sleep"
+            let device = enforcer.cameraActivity == .unknown
+                ? (enforcer.microphoneActivity == .unknown ? "camera or microphone" : "camera")
+                : "microphone"
+            return "Can’t check \(device) use. Forced sleep is on hold."
         }
         if enforcer.isCaptureProtected {
-            return "Status: camera and microphone inactive — safety wait \(format(seconds: enforcer.captureQuietSecondsRemaining))"
+            let remaining = format(seconds: enforcer.captureQuietSecondsRemaining)
+            return "\(enforcer.lastCaptureResetReason) · Safety wait · \(remaining) left"
         }
         if enforcer.isMeetingProtected {
-            return "Status: meeting activity inactive — safety wait \(format(seconds: enforcer.meetingQuietSecondsRemaining))"
-        }
-        if enforcer.lastActuatorFailed {
-            return "Status: ⚠ last sleep attempt failed (see Console.app)"
+            return "Call safety wait · \(format(seconds: enforcer.meetingQuietSecondsRemaining)) left"
         }
         guard let deadline = enforcer.sleepDeadlineSeconds else {
-            return "Status: idle (system will sleep on its own)"
+            return "macOS controls when your Mac sleeps"
         }
         guard deadline.isFinite else {
-            return "Status: whitelisted app is keeping the Mac awake"
+            return "An allowed app is keeping your Mac awake"
         }
         let remaining = deadline - enforcer.idleSeconds
         if remaining > 0 {

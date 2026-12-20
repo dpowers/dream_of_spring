@@ -255,7 +255,7 @@ struct ClosedLidTests {
         app.tick()
         app.sleepNow()
         #expect(sensors.sleepCalls == 0)
-        #expect(app.lastActuatorFailed)
+        #expect(app.sleepFailure?.contains("Sleep wasn’t requested") == true)
         #expect(app.closedLidSuspended)
     }
 
@@ -340,6 +340,17 @@ struct ClosedLidLeaseTests {
         #expect(lease.expire(now: 1, permitted: false))
         #expect(fixture.disabled == false)
         #expect(!fixture.journaled)
+    }
+
+    @Test func restorationFailureTakesPriorityOverTheTrigger() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        #expect(lease.renew(seconds: 10, now: 0, permitted: true))
+        fixture.disabled = nil
+        fixture.failRestore = true
+        #expect(!lease.renew(seconds: 10, now: 2, permitted: true))
+        #expect(lease.error.contains("restore normal sleep"))
+        #expect(lease.ownsOverride)
     }
 
     @Test func anotherUtilityUnknownSettingsAndJournalFailureNeverEnableOverride() {

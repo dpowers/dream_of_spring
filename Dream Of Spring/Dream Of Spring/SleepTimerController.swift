@@ -61,11 +61,12 @@ final class SleepTimerController {
             let status = readServiceStatus()
             guard status == .enabled else {
                 failure = status == .requiresApproval
-                    ? "Approve Dream Of Spring in System Settings → Login Items to change sleep timers"
-                    : "The helper is unavailable; relaunch the installed app to retry setup"
+                    ? "The timer change needed background approval. Try again after approval."
+                    : "The helper was unavailable. Reopen Dream Of Spring and try again."
                 return
             }
         }
+        failure = nil
         isChanging = true
         generation += 1
         let ticket = generation
@@ -79,7 +80,7 @@ final class SleepTimerController {
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
             guard self?.generation == ticket else { return }
-            reply(false, "The helper did not respond to the sleep timer change")
+            reply(false, "The helper didn’t respond. Check the timer before trying again.")
         }
         if let transport {
             transport(minutes, source, reply)
@@ -90,7 +91,7 @@ final class SleepTimerController {
 
     private static func sendToHelper(minutes: Int, source: SleepTimerSource, reply: @escaping Reply) {
         guard let requirement = ClosedLidService.helperRequirement else {
-            reply(false, "Changing sleep timers requires a signed app")
+            reply(false, "Use a signed copy of Dream Of Spring to change sleep timers")
             return
         }
         let connection = NSXPCConnection(machServiceName: ClosedLidService.name, options: .privileged)
@@ -102,9 +103,7 @@ final class SleepTimerController {
                 .error("Sleep timer XPC failed: \(String(describing: error), privacy: .public)")
             Task { @MainActor in
                 connection.invalidate()
-                // An older helper still running after an update lacks this
-                // operation; relaunching restarts it with the new binary.
-                reply(false, "Helper: \(error.localizedDescription)")
+                reply(false, "Couldn’t reach the helper. Check the timer and try again.")
             }
         } as? ClosedLidServiceProtocol
         proxy?.setSleepTimer(minutes: minutes, source: source.rawValue) { success, detail in

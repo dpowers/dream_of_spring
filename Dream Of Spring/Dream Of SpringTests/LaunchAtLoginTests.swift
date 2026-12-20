@@ -54,6 +54,8 @@ struct LaunchAtLoginTests {
         controller.toggle()
 
         #expect(service.registrations == 1)
+        #expect(controller.needsApproval)
+        #expect(controller.failure == nil)
         #expect(service.settingsOpens == 1)
         #expect(!controller.isEnabled)
 
@@ -74,6 +76,23 @@ struct LaunchAtLoginTests {
         #expect(service.registrations == 0)
         #expect(service.unregistrations == 0)
         #expect(!controller.isEnabled)
+    }
+
+    @Test func failedToggleReportsDirectionUntilStatusChanges() {
+        let service = Service()
+        let controller = LaunchAtLogin(startAutomatically: false, readStatus: { service.status },
+            register: { throw NSError(domain: "LaunchAtLoginTests", code: 2) },
+            unregister: { throw NSError(domain: "LaunchAtLoginTests", code: 3) },
+            openSettings: { Issue.record("A registration failure is not a request for approval") })
+        controller.toggle()
+        controller.refresh()
+        #expect(controller.failure?.contains("turn on") == true)
+        service.status = .enabled
+        controller.refresh()
+        #expect(controller.failure == nil)
+        controller.toggle()
+        #expect(controller.failure?.contains("turn off") == true)
+        #expect(controller.isEnabled)
     }
 
     @Test func ordinaryToggleRegistersAndUnregisters() {

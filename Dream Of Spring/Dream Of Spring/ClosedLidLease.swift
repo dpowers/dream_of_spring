@@ -27,28 +27,28 @@ nonisolated final class ClosedLidLease {
     func renew(seconds: TimeInterval, now: TimeInterval, permitted: Bool) -> Bool {
         guard permitted, seconds.isFinite, seconds > 0, now.isFinite else { return release() }
         guard let disabled = readDisabled() else {
-            _ = release()
-            error = "Cannot read the system sleep setting"
+            guard release() else { return false }
+            error = "Can’t check whether macOS allows sleep. Keep the lid open."
             return false
         }
         if !ownsOverride {
             guard !disabled else {
-                error = "Closed-lid protection blocked by another keep-awake app (like Amphetamine) — quit it to use protection"
+                error = "Sleep is already disabled. Check other keep-awake apps."
                 return false
             }
             guard journal(true) else {
-                error = "Cannot save sleep recovery information"
+                error = "Keep Awake couldn’t save the settings needed to restore sleep."
                 return false
             }
             ownsOverride = true
             guard writeDisabled(true), readDisabled() == true else {
-                _ = release()
-                error = "macOS did not enable closed-lid protection"
+                guard release() else { return false }
+                error = "Couldn’t confirm closed-lid protection. Keep the lid open."
                 return false
             }
         } else if !disabled {
-            _ = release()
-            error = "Closed-lid protection interrupted by another keep-awake app (like Amphetamine) — quit it to resume"
+            guard release() else { return false }
+            error = "Sleep was re-enabled elsewhere. Check other keep-awake apps."
             return false
         }
         expiresAt = now + min(seconds, ClosedLidService.maximumLeaseSeconds)
@@ -68,11 +68,11 @@ nonisolated final class ClosedLidLease {
         guard ownsOverride else { return true }
         // Do not discard ownership on failure: the watchdog must keep retrying.
         guard writeDisabled(false), readDisabled() == false else {
-            error = "Could not restore system sleep; recovery will retry"
+            error = "Couldn’t restore normal sleep. The helper will try again."
             return false
         }
         guard journal(false) else {
-            error = "Could not clear sleep recovery information"
+            error = "Sleep restored. The helper will retry removing its recovery file."
             return false
         }
         ownsOverride = false

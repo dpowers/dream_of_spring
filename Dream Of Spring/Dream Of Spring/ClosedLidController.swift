@@ -13,8 +13,11 @@ final class ClosedLidController {
     typealias Transport = @MainActor (Double, Bool, Bool, Double, @escaping Reply) -> Void
 
     private(set) var isActive = false
-    private(set) var message = "Preparing closed-lid access"
-    private(set) var needsApproval = false
+    private(set) var message = "Checking the background helper"
+    var needsApproval: Bool { serviceStatus == .requiresApproval }
+    // An operation can fail even when the helper is registered. Keep retries
+    // available in that case, including timer edits after a lid-only failure.
+    var canUseHelper: Bool { serviceStatus == nil || serviceStatus == .enabled }
     private(set) var hasFailure = false
     private let disabled: Bool
     private let transport: Transport?
@@ -61,14 +64,14 @@ final class ClosedLidController {
             let status = readServiceStatus()
             if status == .notRegistered || status == .notFound { try registerService() }
             refreshSupport()
-            Logger(subsystem: ClosedLidService.name, category: "Setup").info("Closed-lid service status: \(self.readServiceStatus().rawValue)")
+            Logger(subsystem: ClosedLidService.name, category: "Setup").info("Background helper status: \(self.serviceStatus?.rawValue ?? -1)")
         } catch {
             refreshSupport()
             // macOS can register the daemon, then reject bootstrapping until
             // approval. That is a pending permission, not a setup failure.
-            if needsApproval { return }
+            if needsApproval || serviceStatus == .enabled { return }
             hasFailure = true
-            message = "Could not prepare closed-lid access: \(error.localizedDescription)"
+            message = "Couldn’t set up the helper. Reopen Dream Of Spring from Applications."
             Logger(subsystem: ClosedLidService.name, category: "Setup").error("Closed-lid registration failed: \(String(describing: error), privacy: .public)")
         }
     }
@@ -91,29 +94,29 @@ final class ClosedLidController {
             refreshSupport()
             if !needsApproval {
                 hasFailure = true
-                message = "Couldn’t repair closed-lid access: \(error.localizedDescription)"
+                message = "Couldn’t repair the helper. Reinstall Dream Of Spring and try again."
+                Logger(subsystem: ClosedLidService.name, category: "Setup").error("Helper repair failed: \(String(describing: error), privacy: .public)")
             }
         }
     }
 
-    private func refreshSupport() {
+    func refreshSupport() {
         guard !disabled, transport == nil else { return }
         let status = readServiceStatus()
         guard status != serviceStatus else { return }
         serviceStatus = status
-        needsApproval = status == .requiresApproval
+        if status != .enabled { isActive = false }
         hasFailure = status != .enabled && !needsApproval
         if needsApproval {
-            message = "macOS approval required for closed-lid access"
+            message = "Allow Dream Of Spring to run in the background"
         } else if status == .enabled {
-            if !isActive { message = "Ready — waiting for an allowed app's system-sleep assertion" }
+            if !isActive { message = "Ready for closed-lid use and sleep timer changes" }
         } else {
-            message = "Closed-lid helper is unavailable; relaunch the installed app to retry setup"
+            message = "Helper unavailable. Reopen Dream Of Spring from Applications."
         }
     }
 
     func update(seconds: Double, allowOnBattery: Bool = false, protectBattery: Bool, reserve: Double) {
-        refreshSupport()
         pending = Request(seconds: seconds, allowOnBattery: allowOnBattery, protectBattery: protectBattery, reserve: reserve)
         sendPending()
     }
@@ -126,6 +129,7 @@ final class ClosedLidController {
     }
 
     private func sendPending() {
+        refreshSupport()
         guard !inFlight else { return }
         if !releaseWaiters.isEmpty { pending.seconds = 0 }
         let request = pending
@@ -137,15 +141,9 @@ final class ClosedLidController {
             finishRelease(success: true, message: "")
             return
         }
-        if transport == nil {
-            let status = readServiceStatus()
-            needsApproval = status == .requiresApproval
-            guard status == .enabled else {
-                message = needsApproval ? "macOS approval required for closed-lid access" : "Closed-lid helper is unavailable; relaunch the installed app to retry setup"
-                isActive = false
-                finishRelease(success: possiblyActiveUntil <= ProcessInfo.processInfo.systemUptime, message: message)
-                return
-            }
+        guard canUseHelper else {
+            finishRelease(success: possiblyActiveUntil <= ProcessInfo.processInfo.systemUptime, message: message)
+            return
         }
         inFlight = true
         generation += 1
@@ -171,7 +169,7 @@ final class ClosedLidController {
         } else {
             if connection == nil {
                 guard let requirement = ClosedLidService.helperRequirement else {
-                    complete(ticket: ticket, request: request, success: false, detail: "Closed-lid support requires a signed app")
+                    complete(ticket: ticket, request: request, success: false, detail: "Use a signed copy of Dream Of Spring for closed-lid protection")
                     return
                 }
                 let client = NSXPCConnection(machServiceName: ClosedLidService.name, options: .privileged)
@@ -181,7 +179,12 @@ final class ClosedLidController {
                 connection = client
             }
             let proxy = connection?.remoteObjectProxyWithErrorHandler { error in
-                Task { @MainActor in reply(false, "Closed-lid helper: \(error.localizedDescription)") }
+                Logger(subsystem: ClosedLidService.name, category: "Setup").error("Helper connection failed: \(String(describing: error), privacy: .public)")
+                Task { @MainActor in
+                    reply(false, request.seconds > 0
+                        ? "Can’t reach the helper. Your Mac may sleep when you close the lid."
+                        : "Can’t reach the helper to confirm that normal sleep is back.")
+                }
             } as? ClosedLidServiceProtocol
             proxy?.setLease(seconds: request.seconds, allowOnBattery: request.allowOnBattery, protectBattery: request.protectBattery,
                 reserve: request.reserve) { success, detail in
@@ -194,9 +197,12 @@ final class ClosedLidController {
         guard inFlight, generation == ticket else { return }
         timeoutTask?.cancel()
         inFlight = false
-        isActive = success && request.seconds > 0
-        hasFailure = !success
-        message = success ? (isActive ? "Closed-lid protection active" : "Closed-lid protection released") : detail
+        // A reply sent before approval was revoked cannot confirm current protection.
+        if canUseHelper {
+            isActive = success && request.seconds > 0
+            hasFailure = !success
+            message = success ? (isActive ? "Closed-lid protection active" : "Closed-lid protection released") : detail
+        }
         if success && request.seconds == 0 { possiblyActiveUntil = 0 }
         if !success {
             connection?.invalidate()
