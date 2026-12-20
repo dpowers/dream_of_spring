@@ -7,10 +7,6 @@ the lid closed, only while they hold an active system-sleep assertion. The user'
 "sleep when inactive for…" preference is the source of truth; Dream Of Spring's
 job is to make sure that timer actually fires.
 
-Normal enforcement respects the user's configured idle timeout. The menu also
-provides **Sleep Now**, which releases closed-lid protection before requesting
-sleep and suspends reactivation until the next hardware input.
-
 ## Keep Awake with Lid Closed
 
 Choose a preset or **Custom…** (1–1440 minutes) to keep the Mac awake on
@@ -18,7 +14,7 @@ external power or battery without an app assertion. Reopen the menu to check
 for **Keeping awake with lid closed** and the time left before closing the lid.
 Keep the Mac ventilated. A new selection restarts the timer from now.
 **Cancel Keep Awake** and expiry return control to normal sleep and app policies.
-**Sleep Now**, system sleep, quitting and an exhausted battery allowance end
+System sleep, quitting and an exhausted battery allowance end
 the timer. Battery and thermal safeguards still apply.
 
 The deadline uses the enforcer's monotonic clock and lives only in memory.
@@ -88,9 +84,10 @@ startup recovery. Every file the helper compiles must also be listed in the
 build phase's input paths, or Xcode's script sandbox denies the read.
 
 Public idle assertions do not override lid closure. The helper uses `pmset -a
-disablesleep` for a renewable lease of at most ten seconds. This is a system-wide
-override: **use Dream Of Spring's Sleep Now while protection is active**, since
-the ordinary Apple-menu sleep request can be suppressed. Screens can still sleep.
+disablesleep` for a renewable lease of at most ten seconds. This system-wide
+override can suppress **Apple menu → Sleep**. To sleep manually, cancel any
+Keep Awake timer and turn off closed-lid protection for any active apps first.
+Screens can still sleep.
 The helper checks battery protection independently (falling back to
 `HIDIdleTime` if the event-state counters read zero in its session-less context), drops protection on power
 source changes and critical thermal state, and restores sleep on disconnect,

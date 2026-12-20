@@ -64,8 +64,6 @@ final class MenuContent: NSObject, NSMenuDelegate {
             self?.addAppToWhitelistFromPicker()
         }
 
-        menu.addAction("Sleep Now") { [enforcer] in enforcer.sleepNow() }
-
         menu.addItem(.separator())
         addBatteryMenu(to: menu)
         addSleepTimersMenu(to: menu)

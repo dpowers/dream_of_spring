@@ -188,7 +188,7 @@ struct MenuContentTests {
         #expect(menu.items.first?.subtitle?.contains("reopen Dream Of Spring") == true)
         #expect(menu.item(withTitle: keepAwake)?.isEnabled == false)
         #expect(timerItem()?.isEnabled == false)
-        #expect(menu.item(withTitle: "Sleep Now")?.isEnabled == true)
+        #expect(menu.item(withTitle: "Sleep Now") == nil)
         #expect(fixture.sensors.sleepCalls == 0)
     }
 
