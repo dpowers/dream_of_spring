@@ -54,7 +54,7 @@ struct MenuContentTests {
         let fixture = Fixture(controller: helper, timers: timers, login: login)
         defer { fixture.cleanUp() }
         let menu = fixture.content.menu
-        let settings = "Open Login Items in System Settings…"
+        let settings = "Closed-lid protection is off — Open Settings…"
         let keepAwake = "Keep Awake with Lid Closed"
         func timerItem() -> NSMenuItem? {
             menu.item(withTitle: "Sleep Timers")?.submenu?.item(withTitle: "On power adapter: 5 min")
@@ -65,9 +65,14 @@ struct MenuContentTests {
         #expect(menu.item(withTitle: "Launch at Login")?.state == .on)
         #expect(menu.item(withTitle: keepAwake)?.isEnabled == false)
         #expect(timerItem()?.isEnabled == false)
-        #expect(menu.items.contains { $0.title.contains("Closed-lid protection and sleep timer changes") })
-        let action = try #require(menu.items.firstIndex { $0.title == settings })
-        menu.performActionForItem(at: action)
+        let warning = try #require(menu.items.first)
+        #expect(warning.title == settings)
+        #expect(warning.isEnabled)
+        #expect(warning.image != nil)
+        #expect(warning.subtitle == "Turn on Dream Of Spring under Background App Activity.")
+        #expect(menu.items[1].isSeparatorItem)
+        #expect(!fixture.enforcer.closedLidNeedsAttention)
+        menu.performActionForItem(at: 0)
         #expect(services.opens == 1)
 
         services.helper = .enabled
@@ -86,11 +91,72 @@ struct MenuContentTests {
         services.helper = .notFound
         fixture.open()
         #expect(menu.item(withTitle: settings) == nil)
-        #expect(menu.items.contains { $0.title.contains("Reopen Dream Of Spring") })
+        #expect(menu.items.first?.title.contains("Retry Setup") == true)
+        #expect(menu.items.first?.subtitle?.contains("Reopen Dream Of Spring") == true)
         #expect(menu.item(withTitle: keepAwake)?.isEnabled == false)
         #expect(timerItem()?.isEnabled == false)
         #expect(menu.item(withTitle: "Sleep Now")?.isEnabled == true)
         #expect(fixture.sensors.sleepCalls == 0)
+    }
+
+    @Test func pendingLidRequestWarnsUntilApprovalAndNeverPromisesUnlimitedProtection() throws {
+        @MainActor final class Service {
+            var status = SMAppService.Status.requiresApproval
+            var opens = 0
+        }
+        let service = Service()
+        let helper = ClosedLidController(disabled: false, readServiceStatus: { service.status },
+            openSettings: { service.opens += 1 })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        let app = AppIdentifier.bundleID("backup")
+        fixture.enforcer.closedLidPreferences.set(ClosedLidPermission(onlyOnExternalPower: false), for: app)
+        fixture.sensors.inputs.battery = BatteryState(percentage: 90, isOnBatteryPower: true)
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: app, displayName: "Arq", reason: "ArqNoSleep")]
+        fixture.enforcer.tick()
+        fixture.open()
+        let menu = fixture.content.menu
+        #expect(fixture.enforcer.closedLidNeedsAttention)
+        #expect(menu.item(withTitle: "Your Mac may sleep when you close the lid.") != nil)
+        #expect(menu.item(withTitle: "Arq — ArqNoSleep · lid protection off") != nil)
+        let timers = try #require(menu.item(withTitle: "Sleep Timers")?.submenu)
+        let action = try #require(timers.items.firstIndex { $0.title.contains("Enable sleep timer changes") })
+        timers.performActionForItem(at: action)
+        #expect(service.opens == 1)
+
+        // Approval can arrive while AppKit is still tracking the old menu.
+        service.status = .enabled
+        menu.performActionForItem(at: 0)
+        #expect(service.opens == 1)
+        fixture.open()
+        #expect(!fixture.enforcer.closedLidNeedsAttention)
+        #expect(menu.items.first?.title.hasPrefix("Sleep timer") == true)
+        #expect(menu.item(withTitle: "Arq — ArqNoSleep · waiting for lid protection") != nil)
+    }
+
+    @Test func retrySetupRegistersOnlyOnClickAndOpensSettingsWhenNeeded() {
+        @MainActor final class Service {
+            var status = SMAppService.Status.notRegistered
+            var registrations = 0
+            var opens = 0
+        }
+        let service = Service()
+        let helper = ClosedLidController(disabled: false, readServiceStatus: { service.status },
+            registerService: {
+                service.registrations += 1
+                service.status = .requiresApproval
+            }, openSettings: { service.opens += 1 })
+        let fixture = Fixture(controller: helper)
+        defer { fixture.cleanUp() }
+        fixture.open()
+        #expect(service.registrations == 0)
+        fixture.content.menu.performActionForItem(at: 0)
+        #expect(service.registrations == 1)
+        #expect(service.opens == 1)
+        fixture.open()
+        #expect(fixture.content.menu.items.first?.title.contains("Open Settings") == true)
+        #expect(service.registrations == 1)
     }
 
     @Test func failedReadDoesNotClaimNothingBlocksSleep() {

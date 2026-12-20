@@ -55,6 +55,7 @@ final class SleepApplicationDelegate: NSObject, NSApplicationDelegate {
 
     private var iconName: String {
         guard let enforcer else { return "moon.zzz" }
+        if enforcer.closedLidNeedsAttention { return "exclamationmark.triangle.fill" }
         if enforcer.batteryIdleLimitSeconds != nil { return "moon.zzz.fill" }
         if enforcer.closedLidController.isActive { return "laptopcomputer" }
         if enforcer.isPaused { return "moon" }

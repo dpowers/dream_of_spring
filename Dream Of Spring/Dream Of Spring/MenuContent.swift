@@ -27,6 +27,17 @@ final class MenuContent: NSObject, NSMenuDelegate {
     }
 
     private func populate(_ menu: NSMenu) {
+        let helper = enforcer.closedLidController
+        if helper.needsApproval {
+            addApprovalAction(to: menu, title: "Closed-lid protection is off — Open Settings…")
+            menu.addItem(.separator())
+        } else if !helper.canUseHelper {
+            menu.addWarningAction("Closed-lid protection unavailable — Retry Setup", subtitle: helper.message) {
+                helper.prepareSupport()
+                if helper.needsApproval { helper.openApprovalSettings() }
+            }
+            menu.addItem(.separator())
+        }
         addStatus(to: menu)
         if !enforcer.blockers.isEmpty || enforcer.keepAwakeRemaining == nil {
             menu.addItem(.separator())
@@ -104,15 +115,13 @@ final class MenuContent: NSObject, NSMenuDelegate {
             menu.addText("\(state) · \(format(seconds: remaining)) left")
         }
         let helper = enforcer.closedLidController
-        if !helper.canUseHelper {
-            menu.addText("⚠ Closed-lid protection and sleep timer changes are unavailable")
-            menu.addText(helper.message)
-            if helper.needsApproval { addApprovalAction(to: menu) }
-        } else if helper.hasFailure {
-            menu.addText("⚠ \(helper.message)")
-        } else if enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty,
-                  let status = enforcer.closedLidStatus {
-            menu.addText(status)
+        if helper.canUseHelper {
+            if helper.hasFailure {
+                menu.addText("⚠ \(helper.message)")
+            } else if enforcer.keepAwakeRemaining != nil || !enforcer.closedLidPreferences.permissions.isEmpty,
+                      let status = enforcer.closedLidStatus {
+                menu.addText(status)
+            }
         }
         if enforcer.batteryPreferences.isEnabled, enforcer.battery == nil,
            enforcer.lidState != .unavailable || enforcer.powerSource == "Battery Power" {
@@ -160,17 +169,20 @@ final class MenuContent: NSObject, NSMenuDelegate {
 
     private func keepingAwakeDetail(_ status: BlockerStatus) -> String? {
         guard case .keepingAwake(let remaining, let reason) = status else { return nil }
+        if reason == .closedLid && !enforcer.closedLidController.isActive {
+            return enforcer.closedLidNeedsAttention ? "lid protection off" : "waiting for lid protection"
+        }
         let prefix = switch reason {
         case .alwaysAllowed, .allowedUpTo: ""
-        case .closedLid: enforcer.closedLidController.isActive ? "closed-lid protection active, " : "lid protection unconfirmed, "
+        case .closedLid: "closed-lid protection active, "
         case .notEnforced: "not enforced, "
         }
         guard let remaining else { return prefix + "no limit" }
         return prefix + "\(format(seconds: remaining)) left"
     }
 
-    private func addApprovalAction(to menu: NSMenu) {
-        menu.addAction("Open Login Items in System Settings…") { [enforcer] in
+    private func addApprovalAction(to menu: NSMenu, title: String) {
+        menu.addWarningAction(title, subtitle: "Turn on Dream Of Spring under Background App Activity.") { [enforcer] in
             enforcer.closedLidController.openApprovalSettings()
         }
     }
@@ -259,8 +271,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
             submenu.addText("⚠ \(failure)")
         }
         if helper.needsApproval {
-            submenu.addText("Allow background activity to change sleep timers")
-            addApprovalAction(to: submenu)
+            addApprovalAction(to: submenu, title: "Enable sleep timer changes in Settings…")
         } else if !helper.canUseHelper {
             submenu.addText(helper.message)
         } else if timers.isChanging {
@@ -355,6 +366,9 @@ final class MenuContent: NSObject, NSMenuDelegate {
             case .criticalBattery: "critical battery"
             }
             return "Status: \(reason) — sleep in \(format(seconds: plan.remainingSeconds))"
+        }
+        if enforcer.closedLidNeedsAttention {
+            return "Your Mac may sleep when you close the lid."
         }
         if enforcer.closedLidLeaseSeconds > 0 {
             return "An allowed app is asking to keep your Mac awake"
@@ -500,6 +514,19 @@ private extension NSMenu {
                    handler: @escaping () -> Void) {
         let item = ActionMenuItem(title: title, keyEquivalent: keyEquivalent, handler: handler)
         item.state = checked ? .on : .off
+        addItem(item)
+    }
+
+    /// Keep the warning and the instructions in one keyboard-accessible action.
+    func addWarningAction(_ title: String, subtitle: String, handler: @escaping () -> Void) {
+        let item = ActionMenuItem(title: title, keyEquivalent: "", handler: handler)
+        item.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        ])
+        item.subtitle = subtitle
+        item.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Warning")?
+            .withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+        if #available(macOS 27, *) { item.preferredImageVisibility = .visible }
         addItem(item)
     }
 

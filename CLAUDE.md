@@ -48,14 +48,16 @@ seconds; expensive power-settings and capture reads stay at thirty seconds.
 Check the menu for active protection before closing the lid.
 
 Dream Of Spring registers its privileged background helper at startup using
-`SMAppService`. In **System Settings → General → Login Items**, allow Dream
-Of Spring to run in the background to enable closed-lid protection and changes
-to sleep timers. Reading timers and requesting ordinary sleep work independently
+`SMAppService`. In **System Settings → General → Login Items & Extensions**,
+turn on **Dream Of Spring** under **Background App Activity** to enable
+closed-lid protection and changes to sleep timers. Reading timers and requesting ordinary sleep work independently
 of that approval. **Launch at Login** is a separate, optional login item.
 
 The app checks both registrations when the menu opens and during polling.
-When approval is pending, the menu offers a shortcut to Login Items. Startup
-never opens Settings. An enabled registration alone does not confirm closed-lid
+While approval is pending, the first menu item opens Login Items. If an app
+or timer is requesting protection and the helper is unavailable or reports a
+failure, the menu bar icon changes to a warning triangle. Startup never opens
+Settings. An enabled registration alone does not confirm closed-lid
 protection. Wait for the helper to acknowledge the request before closing the
 lid. **Copy Sleep Diagnostics** includes sleep request errors, timer
 change errors and the login item state. Unavailable readings are distinct from a successful

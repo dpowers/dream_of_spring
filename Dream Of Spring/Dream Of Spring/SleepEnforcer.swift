@@ -151,6 +151,11 @@ final class SleepEnforcer {
         }
     }
 
+    /// Reserve the menu bar warning for an actual request that the helper can't honor.
+    var closedLidNeedsAttention: Bool {
+        closedLidLeaseSeconds > 0 && (!closedLidController.canUseHelper || closedLidController.hasFailure)
+    }
+
     /// nil while idle: waiting for an allowed assertion is the normal state, not worth a menu line.
     var closedLidStatus: String? {
         if lidState == .unavailable { return "Keep Awake can’t detect the lid position." }
