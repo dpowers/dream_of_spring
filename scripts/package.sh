@@ -15,7 +15,7 @@ PROJECT="$PROJECT_DIR/Dream Of Spring.xcodeproj"
 SCHEME="Dream Of Spring"
 APP_NAME="Dream Of Spring.app"
 DIST_DIR="$REPO_ROOT/dist"
-DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-DreamOfSpringNotary}"
 TEAM_ID="${TEAM_ID:-HZPG29W5S5}"
 
@@ -144,7 +144,7 @@ echo "==> Stapling notarization ticket to the .app…"
 xcrun stapler staple "$EXPORTED_APP"
 
 echo "==> Verifying the stapled .app passes Gatekeeper…"
-spctl --assess --type execute --verbose "$EXPORTED_APP" 2>&1 | head -3
+spctl --assess --type execute --verbose "$EXPORTED_APP"
 xcrun stapler validate "$EXPORTED_APP" | tail -1
 
 # VERSION is the build date (calver) stamped by the "Stamp version with
@@ -158,7 +158,8 @@ mkdir -p "$PACKAGE_DIR"
 
 echo "==> Staging notarized app…"
 cp -R "$EXPORTED_APP" "$PACKAGE_DIR/"
-cp "$REPO_ROOT/scripts/quit-app.sh" "$PACKAGE_DIR/Quit-Dream-Of-Spring.sh"
+mkdir -p "$PACKAGE_DIR/scripts"
+cp "$REPO_ROOT/scripts/quit-app.sh" "$REPO_ROOT/scripts/install-bundle.sh" "$PACKAGE_DIR/scripts/"
 
 echo "==> Writing recipient installer (Install.command)…"
 cat > "$PACKAGE_DIR/Install.command" <<'INSTALL_EOF'
@@ -172,25 +173,7 @@ cd "$(dirname "$0")"
 APP_NAME="Dream Of Spring.app"
 DEST="/Applications/$APP_NAME"
 
-if [[ ! -d "$APP_NAME" ]]; then
-    echo "error: $APP_NAME not found next to Install.command" >&2
-    exit 1
-fi
-
-# Defensive — notarized apps don't really need this, but it's a no-op if
-# there's no quarantine flag, and it costs nothing.
-xattr -dr com.apple.quarantine "$APP_NAME" 2>/dev/null || true
-
-echo "==> Quitting any running instance…"
-bash "$(dirname "$0")/Quit-Dream-Of-Spring.sh"
-
-if [[ -d "$DEST" ]]; then
-    echo "==> Replacing existing $DEST"
-    rm -rf "$DEST"
-fi
-
-echo "==> Installing to $DEST"
-cp -R "$APP_NAME" "$DEST"
+bash scripts/install-bundle.sh "$APP_NAME" /Applications
 
 echo "==> Launching…"
 open "$DEST"
@@ -211,7 +194,7 @@ set -euo pipefail
 DEST="/Applications/Dream Of Spring.app"
 
 echo "==> Quitting any running instance…"
-bash "$(dirname "$0")/Quit-Dream-Of-Spring.sh"
+bash "$(dirname "$0")/scripts/quit-app.sh"
 
 if [[ -d "$DEST" ]]; then
     echo "==> Removing $DEST"
@@ -278,10 +261,10 @@ README_EOF
 
 mkdir -p "$DIST_DIR"
 ZIP="$DIST_DIR/$PACKAGE_BASENAME.zip"
-rm -f "$ZIP"
 
 echo "==> Creating $ZIP"
-(cd "$STAGE" && ditto -c -k --keepParent "$FOLDER_NAME" "$ZIP")
+(cd "$STAGE" && ditto -c -k --keepParent "$FOLDER_NAME" "$STAGE/package.zip")
+mv -f "$STAGE/package.zip" "$ZIP"
 
 SIZE_HUMAN="$(du -h "$ZIP" | cut -f1)"
 echo

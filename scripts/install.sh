@@ -39,17 +39,8 @@ if [[ ! -d "$BUILT_APP" ]]; then
     exit 1
 fi
 
-echo "==> Quitting any running instance…"
-bash "$(dirname "$0")/quit-app.sh"
-
 DEST="$INSTALL_DIR/$APP_NAME"
-if [[ -d "$DEST" ]]; then
-    echo "==> Removing existing $DEST"
-    rm -rf "$DEST"
-fi
-
-echo "==> Installing to $DEST"
-cp -R "$BUILT_APP" "$DEST"
+bash "$(dirname "$0")/install-bundle.sh" "$BUILT_APP" "$INSTALL_DIR"
 
 # Quarantine isn't usually applied to locally-built apps, but strip just in case.
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
