@@ -108,6 +108,135 @@ struct ClosedLidSetupTests {
         #expect(controller.message.contains("repair"))
     }
 
+    @MainActor private final class Clock { var now = 0.0 }
+
+    @Test func revokedHelperRequiresIndependentConfirmationAfterExpiry() {
+        @MainActor final class Service {
+            var status = SMAppService.Status.enabled
+            var restored = false
+            var reads = 0
+        }
+        let service = Service()
+        let clock = Clock()
+        let controller = ClosedLidController(disabled: false,
+            transport: { _, _, _, _, reply in reply(true, "") }, uptime: { clock.now },
+            normalSleepRestored: { service.reads += 1; return service.restored },
+            readServiceStatus: { service.status })
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        service.status = .requiresApproval
+        controller.refreshSupport()
+        var results: [Bool] = []
+        controller.releaseForSleep { success, _ in results.append(success) }
+        #expect(service.reads == 0)
+        clock.now = 11
+        controller.releaseForSleep { success, _ in results.append(success) }
+        #expect(controller.hasOutstandingLease)
+        service.restored = true
+        controller.releaseForSleep { success, _ in results.append(success) }
+        #expect(results == [false, false, true])
+        #expect(!controller.hasOutstandingLease)
+        #expect(controller.needsApproval)
+    }
+
+    @Test func revokedServiceCannotConfirmProtectionAfterReapproval() throws {
+        @MainActor final class Service { var status = SMAppService.Status.enabled }
+        let service = Service()
+        var replies: [ClosedLidController.Reply] = []
+        let controller = ClosedLidController(disabled: false,
+            transport: { _, _, _, _, reply in replies.append(reply) },
+            readServiceStatus: { service.status })
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        service.status = .requiresApproval
+        controller.refreshSupport()
+        service.status = .enabled
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        try #require(replies.count == 2)
+        replies[0](true, "")
+        #expect(!controller.isActive)
+        #expect(!controller.hasOutstandingLease)
+        replies[1](true, "")
+        #expect(controller.isActive)
+        #expect(controller.hasOutstandingLease)
+    }
+
+    @Test func cancelledTimeoutClearsOnceNormalSleepIsVerified() async throws {
+        let clock = Clock()
+        var reads = 0
+        let controller = ClosedLidController(disabled: false, transport: { _, _, _, _, _ in },
+            requestTimeout: .zero, uptime: { clock.now },
+            normalSleepRestored: { reads += 1; return true })
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        for _ in 0..<100 {
+            if controller.hasFailure { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(controller.hasFailure)
+        clock.now = 11
+        controller.update(seconds: 0, protectBattery: true, reserve: 20)
+        #expect(!controller.hasFailure)
+        #expect(!controller.isActive)
+        controller.update(seconds: 0, protectBattery: true, reserve: 20)
+        #expect(reads == 1)
+    }
+
+    @Test func failedRestorationStillNeedsAcknowledgmentAfterLeaseExpires() {
+        let clock = Clock()
+        var requests: [Double] = []
+        let controller = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            requests.append(seconds)
+            reply(requests.count != 2, "Couldn’t restore normal sleep")
+        }, uptime: { clock.now })
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        controller.update(seconds: 0, protectBattery: true, reserve: 20)
+        #expect(controller.hasFailure)
+        clock.now = 30
+        #expect(!controller.isActive)
+        #expect(controller.hasOutstandingLease)
+        var result: Bool?
+        controller.releaseForSleep { success, _ in result = success }
+        #expect(requests == [10, 0, 0])
+        #expect(result == true)
+        #expect(!controller.hasOutstandingLease)
+        #expect(!controller.hasFailure)
+        controller.update(seconds: 0, protectBattery: true, reserve: 20)
+        #expect(requests.count == 3)
+    }
+
+    @Test func releaseWaiterCanStartExactlyOneNewRequest() {
+        var requests: [Double] = []
+        let controller = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            requests.append(seconds)
+            reply(true, "")
+        })
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        controller.releaseForSleep { _, _ in
+            controller.update(seconds: 5, protectBattery: true, reserve: 20)
+        }
+        #expect(requests == [10, 0, 5])
+    }
+
+    @Test(arguments: [0.5, 1.5])
+    func queuedRenewalsRespectTheOriginalDeadline(delay: Double) throws {
+        let clock = Clock()
+        var requests: [Double] = []
+        var replies: [ClosedLidController.Reply] = []
+        let controller = ClosedLidController(disabled: false, transport: { seconds, _, _, _, reply in
+            requests.append(seconds)
+            replies.append(reply)
+        }, uptime: { clock.now })
+        controller.update(seconds: 2, protectBattery: true, reserve: 20)
+        clock.now = 1
+        controller.update(seconds: 1, protectBattery: true, reserve: 20)
+        clock.now += delay
+        try #require(replies.count == 1)
+        replies[0](true, "")
+        #expect(requests == [2, max(0, 1 - delay)])
+        try #require(replies.count == 2)
+        clock.now = 3
+        replies[1](true, "")
+        #expect(!controller.isActive, "An expired lease cannot confirm protection")
+    }
+
     @Test func disabledRuntimeNeverRegistersOrOpensSettings() async {
         var operations = 0
         let controller = ClosedLidController(disabled: true,

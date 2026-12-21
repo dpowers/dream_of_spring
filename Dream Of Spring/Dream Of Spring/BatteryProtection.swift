@@ -96,8 +96,16 @@ nonisolated struct BatteryProtection {
         estimator.sample(battery, now: now)
         if attention.interacted || previousReserve != reserve { deadline = nil }
         previousReserve = reserve
-        guard enabled, let battery, let cap = battery.idleLimitSeconds(reserve: reserve) else {
+        guard enabled else {
             deadline = nil
+            plan = nil
+            return
+        }
+        // An unavailable reading suppresses enforcement, but it is not
+        // evidence of charging or interaction. Keep any tighter deadline.
+        guard let battery else { plan = nil; return }
+        guard let cap = battery.idleLimitSeconds(reserve: reserve) else {
+            if !battery.isOnBatteryPower { deadline = nil }
             plan = nil
             return
         }

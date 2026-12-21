@@ -29,11 +29,8 @@ final class SleepEnforcer {
         keepAwakeDeadline.map { max(0, $0 - uptime()) }
     }
     private var suspendedInputCount: UInt64?
-    private var sleepRequestPending = false
-    /// Whether the automatic request being released for is still wanted.
-    /// Partial samples never evaluate normal enforcement, so their
-    /// `.doNothing` must not cancel a request a full sample made.
-    private var automaticSleepWanted = false
+    private var pendingSleepID: UUID?
+    private var sleepRequestPending: Bool { pendingSleepID != nil }
     private var isTerminating = false
     private(set) var blockers: [Blocker] = []
     var assertionsAvailable: Bool { latestInputs?.assertionsAvailable == true }
@@ -65,7 +62,8 @@ final class SleepEnforcer {
     private(set) var sleepFailure: String?
     private var failedManualSleep = false
     private(set) var isPaused: Bool = false
-    private(set) var pausedUntil: Date?
+    private var pauseDeadline: TimeInterval?
+    var pausedUntil: Date? { pauseDeadline.map { wallClock().addingTimeInterval($0 - uptime()) } }
 
     let whitelist: Whitelist
     private let readInputs: @MainActor () -> EnforcerReadings
@@ -88,7 +86,7 @@ final class SleepEnforcer {
         startAutomatically: Bool = true,
         uptime: @MainActor @escaping () -> TimeInterval = { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 },
         wallClock: @MainActor @escaping () -> Date = { Date() },
-        readInputs: @MainActor @escaping () -> EnforcerReadings = { EnforcerReadings.read() },
+        readInputs: (@MainActor () -> EnforcerReadings)? = nil,
         requestSleep: @MainActor @escaping () -> Bool = {
             print("[Dream Of Spring] would call IOPMSleepSystem now")
             return true
@@ -100,7 +98,9 @@ final class SleepEnforcer {
         self.closedLidController = closedLidController ?? ClosedLidController(disabled: !startAutomatically || EnforcementRuntime.isDisabled)
         self.sleepTimers = sleepTimers ?? SleepTimerController(disabled: !startAutomatically || EnforcementRuntime.isDisabled)
         self.requestSleep = requestSleep
-        self.readInputs = readInputs
+        self.readInputs = readInputs ?? { [controller = self.closedLidController] in
+            EnforcerReadings.read(ownLeaseActive: controller.hasOutstandingLease)
+        }
         self.uptime = uptime
         self.wallClock = wallClock
         self.startAutomatically = startAutomatically
@@ -125,7 +125,8 @@ final class SleepEnforcer {
     /// icon, where "active right now" is too narrow.
     var nonAlwaysAllowedBlockers: [Blocker] {
         blockers.filter { blocker in
-            !blocker.policyIdentifiers.contains { whitelist.policy(for: $0) == .alwaysAllow }
+            blocker.participatesInEnforcement &&
+                !blocker.policyIdentifiers.contains { whitelist.policy(for: $0) == .alwaysAllow }
         }
     }
 
@@ -184,7 +185,7 @@ final class SleepEnforcer {
 
     func pause(for duration: TimeInterval?) {
         isPaused = true
-        pausedUntil = duration.map { wallClock().addingTimeInterval($0) }
+        pauseDeadline = duration.map { uptime() + $0 }
         if let duration {
             Self.logger.info("Paused for \(Int(duration), privacy: .public) seconds")
         } else {
@@ -194,15 +195,23 @@ final class SleepEnforcer {
 
     func resume() {
         isPaused = false
-        pausedUntil = nil
+        pauseDeadline = nil
         Self.logger.info("Resumed")
     }
 
     func tick() {
+        sampleForEnforcement()
+    }
+
+    private func sampleForEnforcement(previousInputCount: UInt64? = nil) {
         guard !isSleeping, !isTerminating else { return }
         let inputs = readInputs()
         lastFullSampleUptime = uptime()
-        evaluate(inputs, fullSample: true)
+        // HIDIdleTime and the Quartz counter can update at different times.
+        // New input during restoration cancels this attempt even if the
+        // registry still reports the old idle duration.
+        let interacted = previousInputCount != nil && previousInputCount != inputs.humanInputCount
+        evaluate(inputs, fullSample: true, interactedDuringRelease: interacted)
     }
 
     func batterySettingsChanged() { tick() }
@@ -219,7 +228,7 @@ final class SleepEnforcer {
     /// One session, measured from the latest selection. Never persist an override.
     func keepAwake(minutes: Int) {
         guard (1...SleepTimerSettings.maximumMinutes).contains(minutes),
-              !isSleeping, !isTerminating, !sleepRequestPending else { return }
+              !isSleeping, !isTerminating else { return }
         closedLidSuspended = false
         keepAwakeDeadline = uptime() + TimeInterval(minutes * 60)
         tick()
@@ -271,22 +280,28 @@ final class SleepEnforcer {
     }
 
     private func performSleepRequest(manual: Bool = false) {
-        guard !sleepRequestPending else { return }
-        sleepRequestPending = true
-        let inputCount = startAutomatically ? PowerSafetyReadings.humanActivity().count : latestInputs?.humanInputCount
+        guard !sleepRequestPending, !isSleeping, !isTerminating else { return }
+        let id = UUID()
+        pendingSleepID = id
+        let inputCount = latestInputs?.humanInputCount
+        var needsFreshSample = false
         closedLidController.releaseForSleep { [weak self] success, _ in
-            guard let self else { return }
-            self.sleepRequestPending = false
-            guard !self.isTerminating else { return }
+            guard let self, self.pendingSleepID == id else { return }
+            self.pendingSleepID = nil
+            guard !self.isSleeping, !self.isTerminating else { return }
             guard success else {
                 self.failedManualSleep = manual
                 self.sleepFailure = "Couldn’t finish turning off Keep Awake. Sleep wasn’t requested."
                 return
             }
-            let currentInput = self.startAutomatically ? PowerSafetyReadings.humanActivity().count : self.latestInputs?.humanInputCount
-            // The helper round trip is asynchronous. Input or a changed policy
-            // during it may have cancelled an automatic sleep deadline.
-            if !manual && (currentInput != inputCount || !self.automaticSleepWanted) { return }
+            // A helper round trip can outlast a change of power source, a
+            // pause, or a new call. Recompute from fresh sensors once restored.
+            // With no override left, releaseForSleep completes synchronously.
+            if !manual && needsFreshSample {
+                self.sampleForEnforcement(previousInputCount: inputCount)
+                return
+            }
+            if !manual && self.startAutomatically && PowerSafetyReadings.humanActivity().count != inputCount { return }
             let accepted = self.requestSleep()
             self.failedManualSleep = manual && !accepted
             self.sleepFailure = accepted ? nil : (manual
@@ -295,9 +310,11 @@ final class SleepEnforcer {
             self.lastSleepAttemptAt = self.wallClock()
             self.lastSleepAttemptUptime = self.uptime()
         }
+        needsFreshSample = true
     }
 
     func prepareForSleep() {
+        pendingSleepID = nil
         sleepFailure = nil
         suspendClosedLidProtection()
         isSleeping = true
@@ -308,6 +325,12 @@ final class SleepEnforcer {
 
     func didWake() {
         isSleeping = false
+        // Time asleep is not confirmed camera, microphone or meeting inactivity.
+        captureClearance = ActivityClearance()
+        meetingClearance = ActivityClearance()
+        lastCaptureResetReason = "System wake"
+        lastCaptureReadFailed = false
+        lastCaptureResetAt = wallClock()
         // Preserve the interaction timestamp and deadline across every wake;
         // only a short floor lets a person reach the keyboard first.
         batteryProtection.resetDrainEstimate()
@@ -315,9 +338,9 @@ final class SleepEnforcer {
         tick()
     }
 
-    private func evaluate(_ inputs: EnforcerReadings, fullSample: Bool) {
+    private func evaluate(_ inputs: EnforcerReadings, fullSample: Bool, interactedDuringRelease: Bool = false) {
         // Auto-resume if a timed pause has elapsed.
-        if isPaused, let until = pausedUntil, wallClock() >= until {
+        if let deadline = pauseDeadline, uptime() >= deadline {
             resume()
         }
 
@@ -386,9 +409,7 @@ final class SleepEnforcer {
             batteryIdleLimitSeconds: batteryIdleLimitSeconds,
             isClosedLidProtected: closedLidLeaseSeconds > 0
         )
-        lastDecision = Decider.decide(snapshot)
-        if lastDecision == .requestSleep { automaticSleepWanted = true }
-        else if fullSample { automaticSleepWanted = false }
+        lastDecision = interactedDuringRelease ? .doNothing : Decider.decide(snapshot)
         if lastDecision == .requestSleep {
             Self.logger.info("Forcing sleep — idle=\(Int(self.idleSeconds), privacy: .public)s timeout=\(Int(self.configuredTimeoutSeconds), privacy: .public)s active-blockers=\(active.count, privacy: .public)")
             performSleepRequest()
@@ -420,7 +441,9 @@ final class SleepEnforcer {
     private func scheduleNextPoll() {
         guard startAutomatically, !isSleeping, !isTerminating else { return }
         pollTask?.cancel()
-        let delay = nextPollSeconds
+        // Leaving the one-second warning cadence must not postpone the
+        // next full sample by another thirty seconds.
+        let delay = min(nextPollSeconds, max(0, lastFullSampleUptime + 30 - uptime()))
         pollTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self else { return }

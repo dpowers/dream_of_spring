@@ -30,7 +30,7 @@ enum CaptureActivity {
             logger.error("CMIO device list size read failed")
             return .unknown
         }
-        let count = Int(dataSize) / MemoryLayout<CMIOObjectID>.size
+        guard let count = ActivityState.objectCount(bytes: dataSize, of: CMIOObjectID.self) else { return .unknown }
         guard count > 0 else { return .inactive }
         var devices = [CMIOObjectID](repeating: 0, count: count)
         var dataUsed: UInt32 = 0
@@ -43,9 +43,10 @@ enum CaptureActivity {
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
             mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
         )
-        guard dataUsed <= dataSize, Int(dataUsed) % MemoryLayout<CMIOObjectID>.size == 0 else { return .unknown }
+        guard dataUsed <= dataSize,
+              let usedCount = ActivityState.objectCount(bytes: dataUsed, of: CMIOObjectID.self) else { return .unknown }
         var states: [ActivityState] = []
-        for device in devices.prefix(Int(dataUsed) / MemoryLayout<CMIOObjectID>.size) {
+        for device in devices.prefix(usedCount) {
             var isRunning: UInt32 = 0
             var used: UInt32 = 0
             let status = CMIOObjectGetPropertyData(device, &runningAddress, 0, nil,
@@ -74,7 +75,7 @@ enum CaptureActivity {
             logger.error("CoreAudio process list size read failed")
             return .unknown
         }
-        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        guard let count = ActivityState.objectCount(bytes: dataSize, of: AudioObjectID.self) else { return .unknown }
         guard count > 0 else { return .inactive }
         var processes = [AudioObjectID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(system, &listAddress, 0, nil, &dataSize, &processes) == noErr else {
@@ -86,10 +87,10 @@ enum CaptureActivity {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        guard Int(dataSize) <= processes.count * MemoryLayout<AudioObjectID>.size,
-              Int(dataSize) % MemoryLayout<AudioObjectID>.size == 0 else { return .unknown }
+        guard let usedCount = ActivityState.objectCount(bytes: dataSize, of: AudioObjectID.self),
+              usedCount <= count else { return .unknown }
         var states: [ActivityState] = []
-        for process in processes.prefix(Int(dataSize) / MemoryLayout<AudioObjectID>.size) {
+        for process in processes.prefix(usedCount) {
             var isRunning: UInt32 = 0
             var size = UInt32(MemoryLayout<UInt32>.size)
             let status = AudioObjectGetPropertyData(process, &runningInputAddress, 0, nil, &size, &isRunning)

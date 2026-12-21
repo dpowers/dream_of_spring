@@ -101,31 +101,13 @@ enum PowerInfo {
         PowerSafetyReadings.humanActivity()
     }
 
-    /// Reads the currently-active system-sleep timer in seconds. Returns 0 if
-    /// the user explicitly chose "Never", and `nil` if reading failed — the
-    /// caller must suppress enforcement until a fresh read succeeds.
-    ///
-    /// Implementation note: `IOPMCopyPMPreferences` isn't surfaced in the Swift
-    /// IOKit module on macOS 26, so we shell out to `pmset -g`, which already
-    /// resolves to the active power source for us.
-    static func activeSystemSleepTimeoutSeconds() -> TimeInterval? {
-        guard let output = runPMSet(arguments: ["-g"]) else { return nil }
-        for rawLine in output.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            // "sleep                1 (sleep prevented by …)". The trailing
-            // space matters — it disambiguates from any future `sleepXxx` key.
-            guard line.hasPrefix("sleep ") else { continue }
-            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-            guard parts.count >= 2, parts[0] == "sleep", let minutes = Int(parts[1]) else { continue }
-            return TimeInterval(minutes) * 60
-        }
-        logger.error("pmset -g output did not contain a 'sleep' line")
-        return nil
-    }
-
     /// Per-power-source timers from `pmset -g custom`; reading needs no privileges.
     static func sleepTimerSettings() -> SleepTimerSettings? {
         runPMSet(arguments: ["-g", "custom"]).flatMap(SleepTimerSettings.parse(custom:))
+    }
+
+    static func normalSleepRestored() -> Bool {
+        runPMSet(arguments: ["-g"]).flatMap(PowerSafetyReadings.sleepDisabled(in:)) == false
     }
 
     /// Not `Process.waitUntilExit()`: on the main thread that spins the run
@@ -141,10 +123,34 @@ enum PowerInfo {
         }
     }
 
-    static func activeSettings() -> PowerSettings? {
-        let before = activePowerSourceKey()
-        let timeout = activeSystemSleepTimeoutSeconds()
+    /// While our helper holds SleepDisabled, `pmset -g` can show just that
+    /// flag. Only then consult the saved profile for the current source.
+    static func activeSettings(ownLeaseActive: Bool = false) -> PowerSettings? {
+        guard let before = activePowerSourceKey() else { return nil }
+        let timeout = activeSystemSleepTimeoutSeconds(customSource: ownLeaseActive ? before : nil)
         return PowerSettings.validated(timeout: timeout, sourceBefore: before, sourceAfter: activePowerSourceKey())
+    }
+
+    /// Zero means the user chose Never. A failed read must suspend enforcement.
+    static func activeSystemSleepTimeoutSeconds(customSource: String? = nil) -> TimeInterval? {
+        guard let output = runPMSet(arguments: customSource == nil ? ["-g"] : ["-g", "custom"]) else { return nil }
+        let timeout = systemSleepTimeoutSeconds(output, customSource: customSource)
+        if timeout == nil { logger.error("pmset output did not contain a valid system sleep timer") }
+        return timeout
+    }
+
+    nonisolated static func systemSleepTimeoutSeconds(_ output: String, customSource: String? = nil) -> TimeInterval? {
+        if let customSource {
+            guard let source = SleepTimerSource.allCases.first(where: { $0.sectionHeader == customSource + ":" }),
+                  let timer = SleepTimerSettings.parse(custom: output)?.timers[source] else { return nil }
+            return TimeInterval(timer.systemMinutes) * 60
+        }
+        for line in output.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2, parts[0] == "sleep", let minutes = UInt32(parts[1]) else { continue }
+            return TimeInterval(minutes) * 60
+        }
+        return nil
     }
 
     static func activePowerSourceKey() -> String? {

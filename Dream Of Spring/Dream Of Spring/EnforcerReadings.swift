@@ -17,21 +17,20 @@ struct EnforcerReadings {
     var lidState: LidState = .unavailable
     var assertionsAvailable: Bool = true
 
-    static func read() -> Self {
-        let settings = PowerInfo.activeSettings()
+    static func read(ownLeaseActive: Bool = false) -> Self {
+        let settings = PowerInfo.activeSettings(ownLeaseActive: ownLeaseActive)
         let assertions = PowerInfo.assertionSnapshot()
-        let meeting = MeetingActivity.state(assertionReasons: assertions?.reasons)
         let camera = CaptureActivity.cameraInUse()
         let microphone = CaptureActivity.microphoneInUse()
         let battery = PowerInfo.batteryState()
         let human = PowerInfo.humanActivity()
         // Read idle last so the pmset subprocess cannot leave an old HID sample.
-        return Self(idleSeconds: PowerSafetyReadings.hidIdleSeconds(), settings: settings,
-                    blockers: assertions?.blockers ?? [], cameraActivity: camera,
-                    microphoneActivity: microphone, meetingActivity: meeting, battery: battery,
-                    humanInputCount: human.count, humanIdleSeconds: human.idle,
-                    lidState: PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable,
-                    assertionsAvailable: assertions != nil)
+        var result = Self(idleSeconds: PowerSafetyReadings.hidIdleSeconds(), settings: settings,
+                          blockers: [], cameraActivity: camera, microphoneActivity: microphone,
+                          battery: battery, humanInputCount: human.count, humanIdleSeconds: human.idle,
+                          lidState: PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable)
+        result.updateAssertions(assertions)
+        return result
     }
 
     /// Countdown polling avoids invoking pmset and enumerating capture devices
@@ -44,12 +43,16 @@ struct EnforcerReadings {
         result.humanIdleSeconds = human.idle
         result.idleSeconds = PowerSafetyReadings.hidIdleSeconds()
         result.lidState = PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable
-        if refreshAssertions {
-            let assertions = PowerInfo.assertionSnapshot()
-            result.assertionsAvailable = assertions != nil
-            result.blockers = assertions?.blockers ?? []
-        }
+        if refreshAssertions { result.updateAssertions(PowerInfo.assertionSnapshot()) }
         return result
+    }
+
+    /// A short call or a failed read between full polls must restart the
+    /// meeting safety wait, even if the next full poll sees no meeting.
+    mutating func updateAssertions(_ assertions: AssertionReadings?) {
+        assertionsAvailable = assertions != nil
+        blockers = assertions?.blockers ?? []
+        meetingActivity = MeetingActivity.state(assertionReasons: assertions?.reasons)
     }
 }
 

@@ -103,8 +103,12 @@ override. Existing sleep-disable settings belonging to another utility are
 rejected. Concurrent utilities writing the same global flag cannot be reliably
 distinguished and should not be used together.
 
-Sleep requests wait for the helper to acknowledge restoration; failed restoration
-is retried and shown in the menu. Helper cleanup is independent of the existing
+Sleep requests wait for the helper to acknowledge restoration. If the helper
+becomes unreachable after confirming a lease, the app waits for the maximum
+lease duration and checks the system sleep flag directly. Failed restoration
+is retried and shown in the menu. After a delayed release the app samples input,
+power, calls, capture and policies again before requesting automatic sleep.
+Helper cleanup is independent of the existing
 120-second sleep retry cooldown. Automated tests inject the helper transport and
 power-setting backend and never change the real sleep setting. Physical lid-close
 behavior, on AC and battery with no external monitor, requires a manual hardware
@@ -143,6 +147,7 @@ span needs two. The faster of the recent three-minute and rolling ten-minute
 rates wins. Charge
 increases, external power, missing data, and gaps over 90 seconds reset the
 estimate. Within an unattended episode an estimate can only tighten a deadline.
+A missing reading suspends enforcement while preserving the earlier deadline.
 
 These limits override Never, pauses, whitelist policies, capture, meeting
 protection, and the absence of visible app assertions. Shorter normal sleep
@@ -280,7 +285,9 @@ Worst-case latency past the configured timeout: poll (≤30 s) + grace (15 s)
 ### IOKit surface used
 
 - **Configured system-sleep timer:** shells out to `pmset -g`, parses the
-  `sleep` line. App-side reads go through `BoundedCommand`, never
+  `sleep` line. While the app has an acknowledged lease awaiting release,
+  `pmset -g` may only show `SleepDisabled`, so the app reads the active
+  profile from `pmset -g custom`. App-side reads go through `BoundedCommand`, never
   `Process.waitUntilExit()`, which spins the main run loop (re-entering
   `tick()`) and has no timeout. `IOPMCopyPMPreferences` is **not** surfaced in the Swift
   IOKit module on macOS 26 — don't try to call it. (`pmset -g` already

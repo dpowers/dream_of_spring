@@ -312,6 +312,32 @@ nonisolated private final class LeaseFixture {
 }
 
 struct ClosedLidLeaseTests {
+    @Test func queuedRequestsCannotExtendTheOriginalDeadline() {
+        #expect(ClosedLidLease.remainingDuration(seconds: 1, receivedAt: 10, now: 12, batteryRemaining: nil) == 0)
+        #expect(ClosedLidLease.remainingDuration(seconds: 4, receivedAt: 10, now: 12, batteryRemaining: nil) == 2)
+        #expect(ClosedLidLease.remainingDuration(seconds: 100, receivedAt: 10, now: 12, batteryRemaining: nil) == 8)
+        #expect(ClosedLidLease.remainingDuration(seconds: 10, receivedAt: 10, now: 12, batteryRemaining: 3) == 3)
+    }
+
+    @Test func expiredDuringInitialReadNeverDisablesSleep() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        #expect(!lease.renew(seconds: 0.5, now: 0, permitted: true, clock: { 2 }))
+        #expect(fixture.writes.isEmpty)
+        #expect(!fixture.journaled)
+        #expect(!lease.ownsOverride)
+    }
+
+    @Test func expiredDuringWriteRestoresSleepBeforeReply() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        let clock: () -> TimeInterval = { fixture.disabled == true ? 2 : 0 }
+        #expect(!lease.renew(seconds: 0.5, now: 0, permitted: true, clock: clock))
+        #expect(fixture.writes == [true, false])
+        #expect(!fixture.journaled)
+        #expect(!lease.ownsOverride)
+    }
+
     @Test func leaseExpiresWithoutClientAndRenewalsDoNotRewriteSettings() {
         let fixture = LeaseFixture()
         let lease = fixture.makeLease()
@@ -351,6 +377,51 @@ struct ClosedLidLeaseTests {
         #expect(!lease.renew(seconds: 10, now: 2, permitted: true))
         #expect(lease.error.contains("restore normal sleep"))
         #expect(lease.ownsOverride)
+    }
+
+    @Test func failedRestorationCannotBeBypassedByRenewal() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        #expect(lease.renew(seconds: 10, now: 0, permitted: true))
+        fixture.failRestore = true
+        #expect(!lease.release())
+        #expect(!lease.renew(seconds: 10, now: 2, permitted: true))
+        #expect(lease.expiresAt == 0)
+        fixture.failRestore = false
+        #expect(lease.expire(now: 3, permitted: true))
+        #expect(fixture.disabled == false)
+        #expect(!fixture.journaled)
+    }
+
+    @Test func journalRetryLeavesNewExternalOverrideAlone() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        #expect(lease.renew(seconds: 10, now: 0, permitted: true))
+        fixture.failJournal = true
+        #expect(!lease.release())
+        #expect(fixture.disabled == false)
+        fixture.disabled = true // Another app took over after restoration.
+        #expect(!lease.expire(now: 1, permitted: true))
+        fixture.failJournal = false
+        #expect(!lease.renew(seconds: 10, now: 2, permitted: true))
+        #expect(!fixture.journaled)
+        #expect(fixture.disabled == true)
+        #expect(fixture.writes == [true, false])
+        #expect(!lease.ownsOverride)
+    }
+
+    @Test func rejectedRenewalsNeverAcknowledgeProtection() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        #expect(lease.renew(seconds: 10, now: 0, permitted: true))
+        #expect(!lease.renew(seconds: 10, now: 1, permitted: false))
+        #expect(!lease.renew(seconds: .nan, now: 2, permitted: true))
+        #expect(!lease.renew(seconds: 10, now: .infinity, permitted: true))
+        #expect(fixture.disabled == false)
+        #expect(!lease.ownsOverride)
+        #expect(!lease.error.isEmpty)
+        #expect(lease.release())
+        #expect(lease.error.isEmpty)
     }
 
     @Test func anotherUtilityUnknownSettingsAndJournalFailureNeverEnableOverride() {

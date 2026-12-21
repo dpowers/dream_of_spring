@@ -12,7 +12,8 @@ final class ClosedLidController {
     typealias Reply = @MainActor (Bool, String) -> Void
     typealias Transport = @MainActor (Double, Bool, Bool, Double, @escaping Reply) -> Void
 
-    private(set) var isActive = false
+    private var confirmedUntil: TimeInterval = 0
+    var isActive: Bool { confirmedUntil > uptime() && pending.seconds > 0 }
     private(set) var message = "Checking the background helper"
     var needsApproval: Bool { serviceStatus == .requiresApproval }
     // An operation can fail even when the helper is registered. Keep retries
@@ -25,6 +26,8 @@ final class ClosedLidController {
     private let disabled: Bool
     private let transport: Transport?
     private let requestTimeout: Duration
+    private let uptime: @MainActor () -> TimeInterval
+    private let normalSleepRestored: @MainActor () -> Bool
     private let readServiceStatus: (@MainActor () -> SMAppService.Status)?
     private let registerService: @MainActor () throws -> Void
     private let unregisterService: @MainActor () async throws -> Void
@@ -32,9 +35,15 @@ final class ClosedLidController {
     private var serviceStatus: SMAppService.Status?
     private var connection: NSXPCConnection?
     private var generation = 0
-    private var inFlight = false
+    private var inFlight: Request?
+    private var sentAt: TimeInterval = 0
+    private var queuedAt: TimeInterval?
     private var pending = Request(seconds: 0, allowOnBattery: false, protectBattery: true, reserve: 20)
     private var releaseWaiters: [Reply] = []
+    // The watchdog can itself fail to restore sleep. Once the helper confirms
+    // a lease or reports a failed release, wait for an explicit restoration.
+    private(set) var hasOutstandingLease = false
+    private var releaseFailed = false
     private var possiblyActiveUntil: TimeInterval = 0
     private var timeoutTask: Task<Void, Never>?
 
@@ -47,6 +56,8 @@ final class ClosedLidController {
 
     init(disabled: Bool = EnforcementRuntime.isDisabled, transport: Transport? = nil,
          requestTimeout: Duration = .seconds(3),
+         uptime: @MainActor @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         normalSleepRestored: (@MainActor () -> Bool)? = nil,
          readServiceStatus: (@MainActor () -> SMAppService.Status)? = nil,
          registerService: @MainActor @escaping () throws -> Void = {
              try SMAppService.daemon(plistName: ClosedLidService.plistName).register()
@@ -58,6 +69,8 @@ final class ClosedLidController {
         self.disabled = disabled
         self.transport = transport
         self.requestTimeout = requestTimeout
+        self.uptime = uptime
+        self.normalSleepRestored = normalSleepRestored ?? { transport == nil && PowerInfo.normalSleepRestored() }
         // An injected transport only observes registration when the test
         // also supplies a simulated service.
         if transport == nil && readServiceStatus == nil {
@@ -107,10 +120,7 @@ final class ClosedLidController {
         defer { isRepairing = false }
         // A poll may have started a new renewal while the menu was open.
         // Ignore its late reply and leave resumption to a fresh policy check.
-        timeoutTask?.cancel()
-        inFlight = false
-        connection?.invalidate()
-        connection = nil
+        discardConnection()
         connectionFailed = false
         message = "Repairing the background helper. Keep the lid open."
         do {
@@ -140,7 +150,8 @@ final class ClosedLidController {
         guard status != serviceStatus else { return }
         serviceStatus = status
         connectionFailed = false
-        if status != .enabled { isActive = false }
+        let interrupted = inFlight != nil && status != .enabled
+        if status != .enabled { discardConnection() }
         hasFailure = status != .enabled && !needsApproval
         if needsApproval {
             message = "Allow Dream Of Spring to run in the background"
@@ -149,15 +160,33 @@ final class ClosedLidController {
         } else {
             message = "Helper unavailable. Reopen Dream Of Spring from Applications."
         }
+        if interrupted && !releaseWaiters.isEmpty {
+            finishRelease(success: !needsRelease, message: message)
+        }
+    }
+
+    private var needsRelease: Bool { hasOutstandingLease || releaseFailed || uptime() < possiblyActiveUntil }
+
+    private func discardConnection() {
+        if let inFlight, inFlight.seconds > 0 {
+            possiblyActiveUntil = uptime() + ClosedLidService.maximumLeaseSeconds
+        }
+        timeoutTask?.cancel()
+        inFlight = nil
+        confirmedUntil = 0
+        connection?.invalidate()
+        connection = nil
     }
 
     func update(seconds: Double, allowOnBattery: Bool = false, protectBattery: Bool, reserve: Double) {
+        queuedAt = inFlight == nil ? nil : uptime()
         pending = Request(seconds: seconds, allowOnBattery: allowOnBattery, protectBattery: protectBattery, reserve: reserve)
         sendPending()
     }
 
     /// Sleep must wait for restoration of SleepDisabled, rather than racing it.
     func releaseForSleep(_ reply: @escaping Reply) {
+        queuedAt = nil
         pending.seconds = 0
         releaseWaiters.append(reply)
         sendPending()
@@ -165,58 +194,82 @@ final class ClosedLidController {
 
     private func sendPending() {
         refreshSupport()
-        guard !inFlight else { return }
+        guard inFlight == nil else { return }
+        // A shorter renewal waiting behind a slow request must not extend
+        // the timer or battery deadline by the time spent in the queue.
+        if let queuedAt {
+            pending.seconds = max(0, pending.seconds - (uptime() - queuedAt))
+            self.queuedAt = nil
+        }
         if !releaseWaiters.isEmpty { pending.seconds = 0 }
         let request = pending
         if disabled {
             finishRelease(success: true, message: "")
             return
         }
-        if request.seconds == 0 && !isActive && possiblyActiveUntil <= ProcessInfo.processInfo.systemUptime {
+        // Revoking approval can shut down the helper after it restores
+        // sleep but before it replies. Only trust a fresh macOS reading
+        // once every outstanding lease has had time to expire.
+        if request.seconds == 0, possiblyActiveUntil > 0, !canUseHelper || connectionFailed,
+           uptime() >= possiblyActiveUntil, normalSleepRestored() {
+            hasOutstandingLease = false
+            releaseFailed = false
+            possiblyActiveUntil = 0
+            if canUseHelper {
+                connectionFailed = false
+                hasFailure = false
+                message = "Closed-lid protection released"
+            }
+        }
+        if request.seconds == 0 && !needsRelease {
             finishRelease(success: true, message: "")
             return
         }
         guard canUseHelper else {
-            finishRelease(success: possiblyActiveUntil <= ProcessInfo.processInfo.systemUptime, message: message)
+            finishRelease(success: !needsRelease, message: message)
             return
         }
-        inFlight = true
+        inFlight = request
+        sentAt = uptime()
+        if request.seconds == 0 { confirmedUntil = 0 }
         generation += 1
         let ticket = generation
-        if request.seconds > 0 {
-            possiblyActiveUntil = ProcessInfo.processInfo.systemUptime + ClosedLidService.maximumLeaseSeconds
-        }
         timeoutTask = Task { [weak self, requestTimeout] in
             do { try await Task.sleep(for: requestTimeout) } catch { return }
-            self?.complete(ticket: ticket, request: request, success: false, connectionFailed: true,
+            self?.complete(ticket: ticket, success: false, connectionFailed: true,
                 detail: request.seconds > 0
                     ? "Keep Awake timed out"
                     : "Keep Awake timed out. Couldn’t confirm that normal sleep was restored.")
         }
         let reply: Reply = { [weak self] success, detail in
-            self?.complete(ticket: ticket, request: request, success: success, detail: detail)
+            self?.complete(ticket: ticket, success: success, detail: detail)
         }
         if let transport {
             transport(request.seconds, request.allowOnBattery, request.protectBattery, request.reserve, reply)
         } else {
             if connection == nil {
                 guard let requirement = ClosedLidService.helperRequirement else {
-                    complete(ticket: ticket, request: request, success: false, detail: "Use a signed copy of Dream Of Spring for closed-lid protection")
+                    complete(ticket: ticket, success: false, connectionFailed: true, detail: "Use a signed copy of Dream Of Spring for closed-lid protection")
                     return
                 }
                 let client = NSXPCConnection(machServiceName: ClosedLidService.name, options: .privileged)
                 client.setCodeSigningRequirement(requirement)
                 client.remoteObjectInterface = NSXPCInterface(with: ClosedLidServiceProtocol.self)
-                client.resume()
+                client.invalidationHandler = { [weak self, weak client] in
+                    Task { @MainActor in
+                        guard let self, let client, self.connection === client else { return }
+                        self.connectionLost()
+                    }
+                }
+                client.interruptionHandler = client.invalidationHandler
                 connection = client
+                client.resume()
             }
             let proxy = connection?.remoteObjectProxyWithErrorHandler { [weak self] error in
                 Logger(subsystem: ClosedLidService.name, category: "Setup").error("Helper connection failed: \(String(describing: error), privacy: .public)")
                 Task { @MainActor in
-                    self?.complete(ticket: ticket, request: request, success: false, connectionFailed: true,
-                        detail: request.seconds > 0
-                            ? "Can’t reach the Keep Awake helper"
-                            : "Can’t reach the helper to confirm that normal sleep is back.")
+                    guard let self, self.generation == ticket, self.inFlight != nil else { return }
+                    self.connectionLost()
                 }
             } as? ClosedLidServiceProtocol
             proxy?.setLease(seconds: request.seconds, allowOnBattery: request.allowOnBattery, protectBattery: request.protectBattery,
@@ -226,23 +279,57 @@ final class ClosedLidController {
         }
     }
 
-    private func complete(ticket: Int, request: Request, success: Bool, connectionFailed: Bool = false, detail: String) {
-        guard inFlight, generation == ticket else { return }
-        timeoutTask?.cancel()
-        inFlight = false
-        // A reply sent before approval was revoked cannot confirm current protection.
-        if canUseHelper {
-            self.connectionFailed = connectionFailed && request.seconds > 0
-            isActive = success && request.seconds > 0
-            hasFailure = !success
-            message = success ? (isActive ? "Closed-lid protection active" : "Closed-lid protection released") : detail
+    private func connectionLost() {
+        if let inFlight {
+            complete(ticket: generation, success: false, connectionFailed: true,
+                     detail: inFlight.seconds > 0 ? "Can’t reach the Keep Awake helper"
+                        : "Can’t reach the helper to confirm that normal sleep is back.")
+        } else {
+            discardConnection()
+            if pending.seconds > 0 {
+                connectionFailed = true
+                hasFailure = true
+                message = "Can’t reach the Keep Awake helper"
+            }
         }
-        if success && request.seconds == 0 { possiblyActiveUntil = 0 }
+    }
+
+    private func complete(ticket: Int, success: Bool, connectionFailed: Bool = false, detail: String) {
+        guard let request = inFlight, generation == ticket else { return }
+        timeoutTask?.cancel()
+        inFlight = nil
+        if request.seconds > 0 {
+            // An unanswered request might have reached the helper just before
+            // timeout. Give its watchdog a full lease from that point.
+            possiblyActiveUntil = uptime() + ClosedLidService.maximumLeaseSeconds
+            if success { hasOutstandingLease = true }
+        } else if success {
+            hasOutstandingLease = false
+            releaseFailed = false
+            possiblyActiveUntil = 0
+        } else if !connectionFailed {
+            releaseFailed = true
+        }
+        // Never show protection beyond the earliest possible expiry, even
+        // when a very short renewal is acknowledged late.
+        confirmedUntil = success && request.seconds > 0 ? sentAt + min(request.seconds, ClosedLidService.maximumLeaseSeconds) : 0
+        if canUseHelper {
+            self.connectionFailed = connectionFailed
+            hasFailure = !success
+            if !success { message = detail }
+            else if request.seconds == 0 { message = "Closed-lid protection released" }
+            else { message = isActive ? "Closed-lid protection active" : "Waiting for closed-lid protection" }
+        }
         if !success {
             connection?.invalidate()
             connection = nil
         }
-        if request.seconds == 0 { finishRelease(success: success, message: detail) }
+        if request.seconds == 0 {
+            finishRelease(success: success, message: detail)
+            // A waiter can synchronously re-evaluate policy and send a newer
+            // request. Do not dispatch it a second time on return.
+            guard generation == ticket else { return }
+        }
         // A release requested while a renewal was in flight must be sent even
         // if that renewal failed: its effect on the system may be uncertain.
         if pending != request || !releaseWaiters.isEmpty { sendPending() }

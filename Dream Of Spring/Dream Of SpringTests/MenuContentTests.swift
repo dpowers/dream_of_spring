@@ -224,6 +224,26 @@ struct MenuContentTests {
         try requireWarning(in: menu, containing: "Battery protection is on hold")
     }
 
+    @Test(arguments: [false, true])
+    func staleLoginItemDoesNotUndoAnExternalChange(initiallyEnabled: Bool) throws {
+        @MainActor final class Service { var status = SMAppService.Status.notRegistered }
+        let service = Service()
+        service.status = initiallyEnabled ? .enabled : .notRegistered
+        let login = LaunchAtLogin(startAutomatically: false, readStatus: { service.status },
+            register: { Issue.record("Should not register an item the user wanted off") },
+            unregister: { Issue.record("Should not unregister an item the user wanted on") })
+        let fixture = Fixture(login: login)
+        defer { fixture.cleanUp() }
+        fixture.open()
+        let menu = fixture.content.menu
+        let index = try #require(menu.items.firstIndex { $0.title == "Launch at Login" })
+        service.status = initiallyEnabled ? .notRegistered : .enabled
+        login.refresh() // Polling updates the controller, but the open menu is frozen.
+        menu.performActionForItem(at: index)
+        #expect(login.isEnabled != initiallyEnabled)
+        #expect(login.failure == nil)
+    }
+
     @Test func menuRechecksBackgroundApprovalSeparatelyFromLaunchAtLogin() throws {
         @MainActor final class Services {
             var helper = SMAppService.Status.requiresApproval
@@ -499,6 +519,41 @@ struct MenuContentTests {
         let refreshed = try #require(fixture.content.menu.item(withTitle: "Battery Protection")?.submenu)
         #expect(refreshed.item(withTitle: "Reserve target")?.isEnabled == false)
         #expect(refreshed.item(withTitle: "Preserve battery when unattended")?.state == .off)
+    }
+
+    @Test func standaloneProgramsOfferOnlyApplicablePermissions() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let program = AppIdentifier.executablePath("/opt/bin/backup")
+        fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: program)
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: program, displayName: "Backup",
+            reason: "Working", participatesInEnforcement: false)]
+        fixture.enforcer.tick()
+        fixture.open()
+        let menu = try #require(fixture.content.menu.items.first { $0.title.hasPrefix("Backup —") }?.submenu)
+        #expect(menu.item(withTitle: "/opt/bin/backup") != nil)
+        #expect(menu.item(withTitle: "Always allow") == nil)
+        #expect(menu.item(withTitle: "Allow up to 15 minutes") == nil)
+        let remove = try #require(menu.items.firstIndex { $0.title == "Remove unused whitelist entry" })
+        menu.performActionForItem(at: remove)
+        #expect(fixture.enforcer.whitelist.policy(for: program) == nil)
+        let allow = try #require(menu.items.firstIndex { $0.title == "Allow keeping awake with lid closed" })
+        menu.performActionForItem(at: allow)
+        #expect(fixture.enforcer.closedLidPreferences.permission(for: [program]) != nil)
+    }
+
+    @Test func legacyNameOnlyPoliciesCanBeRemoved() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let name = AppIdentifier.processName("Old app")
+        fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: name)
+        fixture.enforcer.closedLidPreferences.set(ClosedLidPermission(), for: name)
+        fixture.open()
+        let menu = try #require(fixture.content.menu.item(withTitle: "App policies")?.submenu?.item(withTitle: "Old app")?.submenu)
+        let remove = try #require(menu.items.firstIndex { $0.title == "Remove old policy" })
+        menu.performActionForItem(at: remove)
+        #expect(fixture.enforcer.whitelist.policy(for: name) == nil)
+        #expect(fixture.enforcer.closedLidPreferences.permission(for: [name]) == nil)
     }
 
     @Test func nestedPolicyActionsPreserveAliasHandling() throws {

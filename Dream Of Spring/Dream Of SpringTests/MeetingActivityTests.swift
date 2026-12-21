@@ -7,15 +7,29 @@ import Testing
 @testable import Dream_Of_Spring
 
 struct MeetingActivityTests {
+    @Test @MainActor func assertionRefreshUpdatesMeetingProtectionAlongsideBlockers() {
+        var readings = EnforcerReadings(idleSeconds: 0, settings: nil, blockers: [])
+        readings.updateAssertions(AssertionReadings(blockers: [], reasons: ["WebRTC"]))
+        #expect(readings.meetingActivity == .active)
+        readings.updateAssertions(nil)
+        #expect(!readings.assertionsAvailable)
+        #expect(readings.meetingActivity == .unknown)
+        readings.updateAssertions(AssertionReadings(blockers: [], reasons: []))
+        #expect(readings.assertionsAvailable)
+        #expect(readings.meetingActivity == .inactive)
+    }
+
     @Test func assertionNamedForACallProtectsWithoutCapture() {
         #expect(MeetingActivity.state(assertionReasons: ["Zoom Meeting in progress"]) == .active)
     }
-    @Test(arguments: ["WebRTC has active PeerConnections", "Screen Sharing", "Active call", "AVConference"])
+    @Test(arguments: ["WebRTC has active PeerConnections", "Screen Sharing", "Active call", "AVConference",
+                      "Peer Connection", "2 active calls", "Currently in a call."])
     func daemonAndBrowserReasonsProtectWithoutGUIApp(reason: String) {
         #expect(MeetingActivity.state(assertionReasons: [reason]) == .active)
     }
     @Test func ordinaryPlaybackDoesNotCountAsMeeting() {
         #expect(MeetingActivity.state(assertionReasons: ["Video Wake Lock"]) == .inactive)
+        #expect(MeetingActivity.state(assertionReasons: ["Inactive call", "Active callback", "In a callback"]) == .inactive)
         #expect(MeetingActivity.state(assertionReasons: []) == .inactive, "A meeting app that is merely running is not a meeting")
         #expect(MeetingActivity.state(assertionReasons: nil) == .unknown)
     }

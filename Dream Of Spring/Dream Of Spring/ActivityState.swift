@@ -12,6 +12,14 @@ nonisolated enum ActivityState: String, Equatable, Sendable {
         return value == 0 ? .inactive : .active
     }
 
+    /// Check the reported allocation size *before* passing a buffer to
+    /// CoreAudio or CoreMediaIO. A partial ID must not be rounded down.
+    static func objectCount<ID>(bytes: UInt32, of type: ID.Type) -> Int? {
+        let stride = MemoryLayout<ID>.stride
+        guard Int(bytes).isMultiple(of: stride) else { return nil }
+        return Int(bytes) / stride
+    }
+
     static func combined(_ states: [Self]) -> Self {
         if states.contains(.active) { return .active }
         if states.contains(.unknown) { return .unknown }
@@ -23,17 +31,18 @@ nonisolated enum ActivityState: String, Equatable, Sendable {
 /// A monotonic clock prevents wall-clock changes from shortening this window.
 nonisolated struct ActivityClearance {
     static let quietSeconds: TimeInterval = 120
-    private var inactiveSince: TimeInterval?
+    private var inactiveWindow: (start: TimeInterval, last: TimeInterval)?
     private(set) var remainingSeconds: TimeInterval = quietSeconds
 
     mutating func permitsSleep(state: ActivityState, uptime: TimeInterval) -> Bool {
-        guard state == .inactive else {
-            inactiveSince = nil
+        guard state == .inactive, uptime.isFinite else {
+            inactiveWindow = nil
             remainingSeconds = Self.quietSeconds
             return false
         }
-        if inactiveSince == nil || uptime < inactiveSince! { inactiveSince = uptime }
-        remainingSeconds = max(0, Self.quietSeconds - (uptime - inactiveSince!))
+        let start = inactiveWindow.flatMap { uptime >= $0.last ? $0.start : nil } ?? uptime
+        inactiveWindow = (start, uptime)
+        remainingSeconds = max(0, Self.quietSeconds - (uptime - start))
         return remainingSeconds == 0
     }
 }

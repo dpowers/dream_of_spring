@@ -16,11 +16,14 @@ import Foundation
 nonisolated enum MeetingActivity {
     static func state(assertionReasons: [String]?) -> ActivityState {
         guard let assertionReasons else { return .unknown }
-        let indicators = ["webrtc", "peerconnection", "screen sharing", "screensharing",
+        let indicators = ["webrtc", "peerconnection", "peer connection", "screen sharing", "screensharing",
                           "screen capture", "screencapture", "video conferenc", "videoconferenc",
-                          "avconferenc", "voip", "active call", "in a call", "voice chat", "zoom meeting"]
+                          "avconferenc", "voip", "voice chat", "zoom meeting"]
         return assertionReasons.contains { reason in
-            indicators.contains { reason.lowercased().contains($0) }
+            let text = reason.lowercased()
+            if indicators.contains(where: { text.contains($0) }) { return true }
+            // A substring search also matches “inactive call” and “active callback”.
+            return text.contains("call") && text.range(of: #"\b(?:active calls?|in a call)\b"#, options: .regularExpression) != nil
         } ? .active : .inactive
     }
 }

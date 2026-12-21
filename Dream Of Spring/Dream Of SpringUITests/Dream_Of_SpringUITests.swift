@@ -29,7 +29,8 @@ final class Dream_Of_SpringUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        let statusItem = app.menuBars.menuBarItems["Dream Of Spring"]
+        // The hidden application menu has the same title and a zero-sized frame.
+        let statusItem = app.statusItems["Dream Of Spring"]
         XCTAssertTrue(statusItem.waitForExistence(timeout: 5))
         statusItem.click()
         let battery = app.menuItems["Battery Protection"]

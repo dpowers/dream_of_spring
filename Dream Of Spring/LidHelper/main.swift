@@ -25,16 +25,7 @@ private func pmset(_ arguments: [String]) -> String? {
 }
 
 private func readDisabled() -> Bool? {
-    guard let output = pmset(["-g"]) else { return nil }
-    for line in output.split(separator: "\n") {
-        let parts = line.split(whereSeparator: \.isWhitespace)
-        if parts.first == "SleepDisabled" {
-            guard parts.count == 2, let value = Int(parts[1]), value == 0 || value == 1 else { return nil }
-            return value == 1
-        }
-    }
-    // An absent SleepDisabled setting means the normal, sleep-enabled default.
-    return output.contains("System-wide power settings:") ? false : nil
+    pmset(["-g"]).flatMap(PowerSafetyReadings.sleepDisabled(in:))
 }
 
 private func journal(_ owned: Bool) -> Bool {
@@ -67,11 +58,25 @@ private func executablePath() -> String? {
     return String(cString: buffer)
 }
 
+/// A connection can outlive the console session that opened it (fast user
+/// switching). Recheck the UID when applying changes and during the lease.
+private struct ClientID: Equatable {
+    let uid: uid_t
+    private let token = UUID()
+
+    var isConsoleUser: Bool {
+        var consoleUID: uid_t = 0
+        return SCDynamicStoreCopyConsoleUser(nil, &consoleUID, nil) != nil
+            && consoleUID != 0 && uid == consoleUID
+    }
+}
+
 private final class Guardian {
     let lease = ClosedLidLease(recovering: FileManager.default.fileExists(atPath: journalURL.path),
         readDisabled: readDisabled, writeDisabled: { pmset(["-a", "disablesleep", $0 ? "1" : "0"]) != nil },
         journal: journal)
-    var owner: UUID?
+    var owner: ClientID?
+    private(set) var isStopping = false
     var allowOnBattery = false
     var protectBattery = true
     var reserve = 20.0
@@ -103,41 +108,65 @@ private final class Guardian {
         return nil
     }
 
-    func update(client: UUID, seconds: Double, allowOnBattery: Bool, protectBattery: Bool, reserve: Double,
+    func update(client: ClientID, seconds: Double, receivedAt: TimeInterval,
+                allowOnBattery: Bool, protectBattery: Bool, reserve: Double,
                 reply: @escaping (Bool, String) -> Void) {
         guard owner == nil || owner == client else {
             reply(false, "Another copy of Dream Of Spring controls Keep Awake. Quit the other copy.")
             return
         }
-        if seconds <= 0 || !seconds.isFinite {
-            let success = lease.release()
-            if success { owner = nil }
+        if seconds == 0 {
+            let success = release()
             reply(success, lease.error)
+            return
+        }
+        guard !isStopping, client.isConsoleUser, seconds.isFinite, seconds > 0 else {
+            reply(false, release() ? "Keep Awake isn’t available in this session." : lease.error)
             return
         }
         self.allowOnBattery = allowOnBattery
         self.protectBattery = protectBattery
         self.reserve = reserve.isFinite ? min(30, max(15, reserve)) : 20
-        batteryPowerAtRenewal = PowerSafetyReadings.batteryState()?.isOnBatteryPower
+        // A renewal can beat the watchdog after unplugging. Keep the
+        // original source until we have checked for a transition.
+        if owner == nil { batteryPowerAtRenewal = PowerSafetyReadings.batteryState()?.isOnBatteryPower }
         if let issue = protectionIssue() {
-            reply(false, lease.release() ? issue : lease.error)
+            reply(false, release() ? issue : lease.error)
             return
         }
-        let duration = min(seconds, protection.plan?.remainingSeconds ?? .infinity)
-        let success = lease.renew(seconds: duration, now: now, permitted: true)
-        if success { owner = client }
+        let start = now
+        let duration = ClosedLidLease.remainingDuration(seconds: seconds, receivedAt: receivedAt,
+            now: start, batteryRemaining: protection.plan?.remainingSeconds)
+        let success = lease.renew(seconds: duration, now: start, permitted: true, clock: { self.now })
+        owner = success ? client : nil
         reply(success, lease.error)
     }
 
-    func disconnect(_ client: UUID) {
-        guard owner == client else { return }
-        if lease.release() { owner = nil }
+    @discardableResult
+    private func release() -> Bool {
+        // Only an active lease belongs to a connection. Failed cleanup is
+        // the helper's responsibility and may be retried by a new client.
+        owner = nil
+        return lease.release()
+    }
+
+    func disconnect(_ client: ClientID) {
+        if owner == client { release() }
+    }
+
+    func stop() {
+        isStopping = true
+        if release() { exit(EXIT_SUCCESS) }
+        logger.error("Waiting for system sleep restoration before exiting")
     }
 
     func tick() {
+        if isStopping { stop(); return }
         restartIfUpdated()
         guard lease.ownsOverride else { return }
-        if !lease.expire(now: now, permitted: protectionIssue() == nil) {
+        let permitted = owner?.isConsoleUser == true && protectionIssue() == nil
+        if !lease.expire(now: now, permitted: permitted) {
+            owner = nil
             logger.error("Sleep recovery failed: \(self.lease.error, privacy: .public)")
         }
         if !lease.ownsOverride { owner = nil }
@@ -158,20 +187,26 @@ private final class Guardian {
 }
 
 private final class Client: NSObject, ClosedLidServiceProtocol {
-    let id = UUID()
+    let id: ClientID
     let guardian: Guardian
-    init(_ guardian: Guardian) { self.guardian = guardian }
+    init(id: ClientID, guardian: Guardian) {
+        self.id = id
+        self.guardian = guardian
+    }
 
     func setLease(seconds: Double, allowOnBattery: Bool, protectBattery: Bool, reserve: Double,
                   reply: @escaping (Bool, String) -> Void) {
+        let receivedAt = guardian.now
         queue.async { [self] in
-            guardian.update(client: id, seconds: seconds, allowOnBattery: allowOnBattery, protectBattery: protectBattery, reserve: reserve, reply: reply)
+            guardian.update(client: id, seconds: seconds, receivedAt: receivedAt,
+                allowOnBattery: allowOnBattery, protectBattery: protectBattery, reserve: reserve, reply: reply)
         }
     }
 
     func setSleepTimer(minutes: Int, source: Int, reply: @escaping (Bool, String) -> Void) {
-        queue.async {
-            guard let source = SleepTimerSource(rawValue: source),
+        queue.async { [self] in
+            guard !guardian.isStopping, id.isConsoleUser,
+                  let source = SleepTimerSource(rawValue: source),
                   let arguments = SleepTimerSettings.pmsetArguments(minutes: minutes, source: source) else {
                 reply(false, "Invalid sleep timer request")
                 return
@@ -196,12 +231,10 @@ private final class Listener: NSObject, NSXPCListenerDelegate {
     init(_ guardian: Guardian) { self.guardian = guardian }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        var consoleUID: uid_t = 0
-        guard SCDynamicStoreCopyConsoleUser(nil, &consoleUID, nil) != nil,
-              consoleUID != 0, connection.effectiveUserIdentifier == consoleUID,
-              let requirement = ClosedLidService.appRequirement else { return false }
+        let id = ClientID(uid: connection.effectiveUserIdentifier)
+        guard id.isConsoleUser, let requirement = ClosedLidService.appRequirement else { return false }
         connection.setCodeSigningRequirement(requirement)
-        let client = Client(guardian)
+        let client = Client(id: id, guardian: guardian)
         connection.exportedInterface = NSXPCInterface(with: ClosedLidServiceProtocol.self)
         connection.exportedObject = client
         connection.invalidationHandler = { queue.async { client.guardian.disconnect(client.id) } }
@@ -230,11 +263,7 @@ signal(SIGINT, SIG_IGN)
 let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
 let interruption = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
 for source in [termination, interruption] {
-    source.setEventHandler {
-        if guardian.lease.release() { exit(EXIT_SUCCESS) }
-        // Stay alive and retry cleanup if the power service is temporarily unavailable.
-        logger.error("Waiting for system sleep restoration before exiting")
-    }
+    source.setEventHandler { guardian.stop() }
     source.resume()
 }
 dispatchMain()

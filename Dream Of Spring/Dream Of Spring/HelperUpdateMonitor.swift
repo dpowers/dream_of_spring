@@ -7,7 +7,7 @@ import Foundation
 /// Identity of a file on disk. Replacing the app bundle gives the helper's
 /// executable a new inode, even when the running process keeps the old one open.
 nonisolated struct ExecutableIdentity: Equatable, Sendable {
-    var device: UInt64
+    var device: dev_t
     var inode: UInt64
     var size: Int64
     var modifiedSeconds: Int
@@ -16,15 +16,15 @@ nonisolated struct ExecutableIdentity: Equatable, Sendable {
     static func read(path: String) -> ExecutableIdentity? {
         var info = stat()
         guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return ExecutableIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino),
+        return ExecutableIdentity(device: info.st_dev, inode: UInt64(info.st_ino),
             size: Int64(info.st_size), modifiedSeconds: info.st_mtimespec.tv_sec,
             modifiedNanoseconds: info.st_mtimespec.tv_nsec)
     }
 }
 
 /// Decides when the root helper should exit so launchd relaunches the updated
-/// binary. Installs delete and then copy the bundle, so a missing or still
-/// changing file is ignored until the replacement stays stable for a few polls.
+/// binary. During installation the bundle may be missing or still changing.
+/// Wait until the replacement stays stable for a few polls.
 nonisolated struct HelperUpdateMonitor: Sendable {
     static let requiredStableObservations = 3
 

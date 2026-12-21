@@ -22,10 +22,14 @@ final class SleepTimerController {
     private let transport: Transport?
     private let readServiceStatus: @MainActor () -> SMAppService.Status
     private var generation = 0
+    private let requestTimeout: Duration
+    private var timeoutTask: Task<Void, Never>?
+    private var connection: NSXPCConnection?
 
     init(disabled: Bool = EnforcementRuntime.isDisabled,
          readSettings: (@MainActor () -> SleepTimerSettings?)? = nil,
          transport: Transport? = nil,
+         requestTimeout: Duration = .seconds(5),
          readServiceStatus: @MainActor @escaping () -> SMAppService.Status = {
              SMAppService.daemon(plistName: ClosedLidService.plistName).status
          }) {
@@ -47,6 +51,7 @@ final class SleepTimerController {
         } else {
             self.transport = nil
         }
+        self.requestTimeout = requestTimeout
         self.readServiceStatus = readServiceStatus
     }
 
@@ -72,29 +77,33 @@ final class SleepTimerController {
         let ticket = generation
         let reply: Reply = { [weak self] success, detail in
             guard let self, self.isChanging, self.generation == ticket else { return }
+            self.timeoutTask?.cancel()
+            self.timeoutTask = nil
+            self.connection?.invalidate()
+            self.connection = nil
             self.isChanging = false
             self.failure = success ? nil : (detail.isEmpty ? "Could not change the sleep timer" : detail)
             self.refresh()
             completion()
         }
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard self?.generation == ticket else { return }
+        timeoutTask = Task { [requestTimeout] in
+            do { try await Task.sleep(for: requestTimeout) } catch { return }
             reply(false, "The helper didn’t respond. Check the timer before trying again.")
         }
         if let transport {
             transport(minutes, source, reply)
         } else {
-            Self.sendToHelper(minutes: minutes, source: source, reply: reply)
+            sendToHelper(minutes: minutes, source: source, reply: reply)
         }
     }
 
-    private static func sendToHelper(minutes: Int, source: SleepTimerSource, reply: @escaping Reply) {
+    private func sendToHelper(minutes: Int, source: SleepTimerSource, reply: @escaping Reply) {
         guard let requirement = ClosedLidService.helperRequirement else {
             reply(false, "Use a signed copy of Dream Of Spring to change sleep timers")
             return
         }
         let connection = NSXPCConnection(machServiceName: ClosedLidService.name, options: .privileged)
+        self.connection = connection
         connection.setCodeSigningRequirement(requirement)
         connection.remoteObjectInterface = NSXPCInterface(with: ClosedLidServiceProtocol.self)
         connection.resume()
@@ -102,13 +111,11 @@ final class SleepTimerController {
             Logger(subsystem: "art.gardenplanner.dream-of-spring", category: "sleep-timers")
                 .error("Sleep timer XPC failed: \(String(describing: error), privacy: .public)")
             Task { @MainActor in
-                connection.invalidate()
                 reply(false, "Couldn’t reach the helper. Check the timer and try again.")
             }
         } as? ClosedLidServiceProtocol
         proxy?.setSleepTimer(minutes: minutes, source: source.rawValue) { success, detail in
             Task { @MainActor in
-                connection.invalidate()
                 reply(success, detail)
             }
         }

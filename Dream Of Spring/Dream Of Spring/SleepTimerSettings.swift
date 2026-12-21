@@ -60,9 +60,9 @@ nonisolated struct SleepTimerSettings: Equatable, Sendable {
         var current: SleepTimerSource?
         var system: [SleepTimerSource: Int] = [:]
         var display: [SleepTimerSource: Int] = [:]
-        for rawLine in output.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if let first = rawLine.first, !first.isWhitespace, line.hasSuffix(":") {
+            if line.hasSuffix(":") {
                 current = SleepTimerSource.allCases.first { $0.sectionHeader == line }
                 continue
             }

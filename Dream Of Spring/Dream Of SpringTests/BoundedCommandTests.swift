@@ -17,6 +17,17 @@ struct BoundedCommandTests {
         #expect(BoundedCommand.run("/bin/echo", ["SleepDisabled", "0"]) == .success("SleepDisabled 0\n"))
     }
 
+    @Test func drainsOutputLargerThanPipeCapacity() throws {
+        let count = 262_144
+        let output = try BoundedCommand.run("/usr/bin/head", ["-c", String(count), "/dev/zero"]).get()
+        #expect(output.utf8.count == count)
+    }
+
+    @Test func descendantHoldingOutputOpenCannotBypassDeadline() {
+        let result = BoundedCommand.run("/bin/sh", ["-c", "/bin/sleep 2 & echo done"], timeout: 0.2)
+        #expect(result == .failure(.timedOut))
+    }
+
     @Test func nonzeroExitFails() {
         #expect(BoundedCommand.run("/usr/bin/false", []) == .failure(.exit(1)))
     }

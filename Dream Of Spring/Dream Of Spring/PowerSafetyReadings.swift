@@ -9,6 +9,20 @@ import CoreGraphics
 
 /// Also compiled into the helper so a stalled GUI cannot bypass battery protection.
 nonisolated enum PowerSafetyReadings {
+    /// An absent flag means the default only on a complete settings read.
+    static func sleepDisabled(in output: String) -> Bool? {
+        var foundTimer = false
+        for line in output.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            if parts.first == "SleepDisabled" {
+                guard parts.count == 2, let value = Int(parts[1]), value == 0 || value == 1 else { return nil }
+                return value == 1
+            }
+            if parts.count >= 2, parts.first == "sleep", UInt32(parts[1]) != nil { foundTimer = true }
+        }
+        return foundTimer && output.contains("System-wide power settings:") ? false : nil
+    }
+
     static func lidIsClosed() -> Bool? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard service != 0 else { return nil }

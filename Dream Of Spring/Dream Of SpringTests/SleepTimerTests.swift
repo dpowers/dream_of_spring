@@ -32,6 +32,13 @@ struct SleepTimerSettingsTests {
         #expect(settings.timers.count == 2, "UPS settings are not exposed")
     }
 
+    @Test func indentedSectionsAndCRLFDoNotMixPowerSources() throws {
+        let output = " AC Power:\r\n sleep 10\r\n Battery Power:\r\n sleep 5\r\n UPS Power:\r\n sleep 1\r\n"
+        let settings = try #require(SleepTimerSettings.parse(custom: output))
+        #expect(settings.timers[.ac]?.systemMinutes == 10)
+        #expect(settings.timers[.battery]?.systemMinutes == 5)
+    }
+
     @Test func desktopReportsOnlyACAndGarbageIsRejected() throws {
         let desktop = try #require(SleepTimerSettings.parse(custom: "AC Power:\n sleep 30\n"))
         #expect(desktop.timers[.battery] == nil)
@@ -90,6 +97,28 @@ struct SleepTimerControllerTests {
         #expect(requests == 1)
         #expect(controller.failure == "macOS rejected the sleep timer change")
         #expect(!controller.isChanging)
+    }
+
+    @Test func lateTimerReplyCannotCompleteANewerRequest() async throws {
+        var replies: [SleepTimerController.Reply] = []
+        var completions = 0
+        let controller = SleepTimerController(disabled: true,
+            transport: { _, _, reply in replies.append(reply) }, requestTimeout: .zero)
+        controller.set(minutes: 5, for: .ac) { completions += 1 }
+        for _ in 0..<100 {
+            if !controller.isChanging { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(controller.failure != nil)
+        #expect(completions == 1)
+        controller.set(minutes: 10, for: .ac) { completions += 1 }
+        try #require(replies.count == 2)
+        replies[0](true, "")
+        #expect(controller.isChanging)
+        replies[1](true, "")
+        #expect(!controller.isChanging)
+        #expect(controller.failure == nil)
+        #expect(completions == 2)
     }
 
     @Test func disabledRuntimeNeverReadsOrWritesRealSettings() {

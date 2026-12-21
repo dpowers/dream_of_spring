@@ -23,11 +23,12 @@ final class Dream_Of_SpringUITestsLaunchTests: XCTestCase {
         app.launchArguments = ["--disable-sleep-enforcement"]
         app.launch()
 
-        // Insert steps here to perform after app launch but before taking a screenshot,
-        // such as logging into a test account or navigating somewhere in the app
-
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = "Launch Screen"
+        // The app has no launch window. Capture its visible status item.
+        let item = app.statusItems["Dream Of Spring"]
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        XCTAssertTrue(item.isHittable)
+        let attachment = XCTAttachment(screenshot: item.screenshot())
+        attachment.name = "Menu bar icon"
         attachment.lifetime = .keepAlways
         add(attachment)
     }

@@ -11,6 +11,13 @@ nonisolated enum WhitelistPolicy: Hashable, Codable, Sendable {
     /// still want sleep to win after a long unattended stretch.
     case allowUpTo(seconds: TimeInterval)
 
+    /// Both the saved duration and the deadline must fit the menu's
+    /// whole-second display. JSON can contain finite values far beyond Int.
+    var isValid: Bool {
+        guard case .allowUpTo(let seconds) = self else { return true }
+        return seconds >= 0 && Int(exactly: (seconds + Decider.graceSeconds).rounded()) != nil
+    }
+
     /// The idle-time threshold at which this policy stops exempting the app.
     /// `nil` policy (no entry) is handled by the caller and equals `timeout`.
     func effectiveThreshold(configuredTimeout: TimeInterval) -> TimeInterval {
@@ -87,6 +94,7 @@ final class Whitelist {
     }
 
     func setPolicy(_ policy: WhitelistPolicy?, for id: AppIdentifier, replacing aliases: [AppIdentifier] = []) {
+        guard policy?.isValid != false else { return }
         for alias in aliases { policies.removeValue(forKey: alias) }
         policies[id] = policy
         save()
@@ -113,7 +121,8 @@ final class Whitelist {
         if let data = defaults.data(forKey: Self.policiesKey) {
             do {
                 let entries = try JSONDecoder().decode([WhitelistEntry].self, from: data)
-                policies = Dictionary(entries.map { ($0.id, $0.policy) }, uniquingKeysWith: { _, last in last })
+                policies = Dictionary(entries.filter(\.policy.isValid).map { ($0.id, $0.policy) },
+                                      uniquingKeysWith: { _, last in last })
                 return
             } catch {
                 Self.logger.error("Failed to decode whitelist: \(error.localizedDescription, privacy: .public)")

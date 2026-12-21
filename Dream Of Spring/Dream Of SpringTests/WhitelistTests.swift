@@ -97,6 +97,22 @@ struct WhitelistTests {
         #expect(wl.policy(for: id) == nil)
     }
 
+    @Test func invalidDurationsCannotBreakTheMenuOrPreventOtherPoliciesFromSaving() throws {
+        let defaults = freshDefaults()
+        let parent = AppIdentifier.bundleID("parent")
+        let helper = AppIdentifier.bundleID("helper")
+        defaults.set(try JSONEncoder().encode([
+            WhitelistEntry(id: parent, policy: .allowUpTo(seconds: 1e100)),
+            WhitelistEntry(id: helper, policy: .alwaysAllow)
+        ]), forKey: "whitelistPolicies")
+        let wl = Whitelist(defaults: defaults)
+        #expect(wl.policies == [helper: .alwaysAllow])
+        wl.setPolicy(.allowUpTo(seconds: .infinity), for: parent, replacing: [helper])
+        #expect(wl.policies == [helper: .alwaysAllow])
+        wl.setPolicy(.allowUpTo(seconds: 900), for: parent)
+        #expect(Whitelist(defaults: defaults).policy(for: parent) == .allowUpTo(seconds: 900))
+    }
+
     @Test func combinedPolicyShowsTheStrongestParentOrHelperExemption() {
         let wl = Whitelist(defaults: freshDefaults())
         let parent: AppIdentifier = .bundleID("com.example.app")

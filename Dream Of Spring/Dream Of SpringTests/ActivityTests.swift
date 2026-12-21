@@ -7,6 +7,25 @@ import Testing
 @testable import Dream_Of_Spring
 
 struct ActivityTests {
+    @Test func malformedCaptureListSizesCannotTruncateBuffers() {
+        #expect(ActivityState.objectCount(bytes: 0, of: UInt32.self) == 0)
+        #expect(ActivityState.objectCount(bytes: 3, of: UInt32.self) == nil)
+        #expect(ActivityState.objectCount(bytes: 5, of: UInt32.self) == nil)
+        #expect(ActivityState.objectCount(bytes: 8, of: UInt32.self) == 2)
+    }
+
+    @Test func rollbackWithinQuietWindowAndInvalidTimeResetClearance() {
+        var clearance = ActivityClearance()
+        _ = clearance.permitsSleep(state: .inactive, uptime: 10)
+        _ = clearance.permitsSleep(state: .inactive, uptime: 110)
+        _ = clearance.permitsSleep(state: .inactive, uptime: 100)
+        #expect(clearance.remainingSeconds == 120)
+        let invalid = clearance.permitsSleep(state: .inactive, uptime: .infinity)
+        #expect(!invalid)
+        let recovered = clearance.permitsSleep(state: .inactive, uptime: 250)
+        #expect(!recovered)
+    }
+
     @Test func failedOrIncompleteReadsAreUnknown() {
         #expect(ActivityState.sample(status: -1, value: 0, bytes: 4) == .unknown)
         #expect(ActivityState.sample(status: 0, value: 0, bytes: 0) == .unknown)

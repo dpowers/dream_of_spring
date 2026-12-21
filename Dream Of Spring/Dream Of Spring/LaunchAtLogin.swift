@@ -42,8 +42,9 @@ final class LaunchAtLogin {
         // relaunch. 30 s matches the enforcer's cadence.
         Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: LaunchAtLogin.pollInterval)
-                self?.refresh()
+                do { try await Task.sleep(for: LaunchAtLogin.pollInterval) } catch { return }
+                guard let self else { return }
+                self.refresh()
             }
         }
     }
@@ -63,8 +64,13 @@ final class LaunchAtLogin {
         if needsApproval { openSettings() }
     }
 
-    func toggle() {
+    func toggle() { setEnabled(!isEnabled) }
+
+    func setEnabled(_ enabled: Bool) {
         refresh()
+        // The menu shows a snapshot. Another app or Settings might already
+        // have made the requested change while this menu was open.
+        guard needsApproval || enabled != isEnabled else { return }
         let wasEnabled = isEnabled
         failure = nil
         do {

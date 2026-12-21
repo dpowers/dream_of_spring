@@ -55,8 +55,13 @@ final class MenuContent: NSObject, NSMenuDelegate {
                 .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             for entry in sorted {
                 let policy = enforcer.whitelist.policy(for: entry.id)
-                addPolicyMenu(to: policies, identifier: entry.id,
-                              label: "\(marker(for: policy))  \(entry.name) \(policySuffix(for: policy))")
+                let label: String
+                if case .bundleID = entry.id {
+                    label = "\(marker(for: policy))  \(entry.name) \(policySuffix(for: policy))"
+                } else {
+                    label = entry.name
+                }
+                addPolicyMenu(to: policies, identifier: entry.id, label: label)
             }
         }
         policies.addItem(.separator())
@@ -73,8 +78,9 @@ final class MenuContent: NSObject, NSMenuDelegate {
                 launchAtLogin.openApprovalSettings()
             }
         } else {
-            menu.addAction("Launch at Login", checked: launchAtLogin.isEnabled) { [launchAtLogin] in
-                launchAtLogin.toggle()
+            let enabled = launchAtLogin.isEnabled
+            menu.addAction("Launch at Login", checked: enabled) { [launchAtLogin] in
+                launchAtLogin.setEnabled(!enabled)
             }
         }
         menu.addItem(.separator())
@@ -380,6 +386,20 @@ final class MenuContent: NSObject, NSMenuDelegate {
         let identifiers = [identifier] + alternateIdentifiers
         let current = enforcer.whitelist.policy(for: identifiers)
         let lidPermission = enforcer.closedLidPreferences.permission(for: identifiers)
+        // Assertions are keyed by bundle ID or exact executable path. Legacy
+        // name-only policies cannot match either, but must remain removable.
+        if case .processName = identifier {
+            policyMenu.addText("Choose this app again to match it by its bundle ID.")
+            policyMenu.addAction("Remove old policy") { [enforcer] in
+                enforcer.whitelist.remove(identifier)
+                enforcer.closedLidPreferences.set(nil, for: identifier)
+                enforcer.tick()
+            }
+            return
+        }
+        if case .executablePath(let path) = identifier {
+            policyMenu.addText(path)
+        }
         policyMenu.addAction("Allow keeping awake with lid closed", checked: lidPermission != nil) { [enforcer] in
             let enabled = enforcer.closedLidPreferences.permission(for: identifiers) == nil
             enforcer.closedLidPreferences.set(enabled ? ClosedLidPermission() : nil,
@@ -395,6 +415,17 @@ final class MenuContent: NSObject, NSMenuDelegate {
             }
             policyMenu.addText("Only while this app asks macOS to stay awake.")
             policyMenu.addText("Battery protection still applies.")
+        }
+        // Standalone executables never participate in ordinary enforcement.
+        guard case .bundleID = identifier else {
+            if current != nil {
+                policyMenu.addItem(.separator())
+                policyMenu.addAction("Remove unused whitelist entry") { [enforcer] in
+                    enforcer.whitelist.remove(identifier)
+                    enforcer.tick()
+                }
+            }
+            return
         }
         policyMenu.addItem(.separator())
         policyMenu.addAction("Don't whitelist", checked: current == nil) { [enforcer] in
@@ -511,7 +542,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
     }
 
     private func format(seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        guard let total = Int(exactly: max(0, seconds.rounded())) else { return "unavailable" }
         if total < 60 { return "\(total) s" }
         let m = total / 60
         let s = total % 60
@@ -547,13 +578,15 @@ final class MenuContent: NSObject, NSMenuDelegate {
         panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(filePath: "/Applications")
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let identifier: AppIdentifier
-        if let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier {
-            identifier = .bundleID(bid)
-        } else {
-            identifier = .processName(url.deletingPathExtension().lastPathComponent)
+        guard let bid = Bundle(url: url)?.bundleIdentifier, !bid.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "Couldn’t identify this app"
+            alert.informativeText = "Choose an app with a bundle ID. You can allow standalone programs from the list of current blockers."
+            alert.runModal()
+            return
         }
-        enforcer.whitelist.setPolicy(.alwaysAllow, for: identifier)
+        enforcer.whitelist.setPolicy(.alwaysAllow, for: .bundleID(bid))
+        enforcer.tick()
     }
 }
 

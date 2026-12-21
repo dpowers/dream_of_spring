@@ -21,6 +21,12 @@ struct HelperUpdateMonitorTests {
         #expect(decisions(Array(repeating: identity(inode: 1), count: 10)) == Array(repeating: false, count: 10))
     }
 
+    @Test func signedDeviceNumbersDistinguishIdenticalInodes() {
+        var replacement = identity(inode: 1)
+        replacement.device = dev_t.min
+        #expect(decisions([replacement, replacement, replacement]) == [false, false, true])
+    }
+
     @Test func missingExecutableDuringInstallDoesNotRestart() {
         #expect(decisions(Array(repeating: nil, count: 10)) == Array(repeating: false, count: 10))
     }
@@ -56,7 +62,7 @@ struct HelperUpdateMonitorTests {
         let original = try #require(ExecutableIdentity.read(path: file.path))
         #expect(ExecutableIdentity.read(path: directory.path) == nil)
 
-        // Mirror install.sh: delete, then copy in a new file.
+        // A manual replacement can briefly leave the path empty.
         try FileManager.default.removeItem(at: file)
         #expect(ExecutableIdentity.read(path: file.path) == nil)
         try Data("new".utf8).write(to: file)

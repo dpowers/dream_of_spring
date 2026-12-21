@@ -121,6 +121,21 @@ struct BatteryBudgetTests {
         #expect(protection.plan?.shouldWarn == false)
     }
 
+    @Test func missingReadingDoesNotRenewAnAdaptiveDeadline() {
+        var protection = BatteryProtection()
+        for second in stride(from: 0, through: 180, by: 30) {
+            protection.update(battery: battery(30 - Double(second) / 60), idle: Double(second),
+                inputCount: 1, now: Double(second), enabled: true, reserve: 20)
+        }
+        #expect(protection.plan?.idleLimitSeconds == 600)
+        protection.update(battery: nil, idle: 210, inputCount: 1, now: 210, enabled: true, reserve: 20)
+        #expect(protection.plan == nil)
+        protection.update(battery: battery(27), idle: 240, inputCount: 1, now: 240, enabled: true, reserve: 20)
+        #expect(protection.drainPerHour == nil)
+        #expect(protection.plan?.remainingSeconds == 360)
+        #expect(protection.plan?.reason == .approachingReserve)
+    }
+
     @Test func acceleratedWorkloadUsesRecentRate() {
         var estimator = BatteryDrainEstimator()
         for second in stride(from: 0, through: 600, by: 30) {

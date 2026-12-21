@@ -13,8 +13,11 @@ nonisolated struct BatteryState: Equatable, Sendable {
                           isOnBatteryPower: Bool) -> Self? {
         guard currentCapacity.isFinite, maxCapacity.isFinite,
               maxCapacity > 0, currentCapacity >= 0, currentCapacity <= maxCapacity else { return nil }
-        return Self(percentage: currentCapacity / maxCapacity * 100,
-                    isOnBatteryPower: isOnBatteryPower)
+        // Preserve exact whole percentages at the reserve and drain thresholds.
+        // Dividing first can turn a reported 28/100 into 28.000000000000004.
+        let scaled = currentCapacity * 100
+        let percentage = scaled.isFinite ? scaled / maxCapacity : currentCapacity / maxCapacity * 100
+        return Self(percentage: percentage, isOnBatteryPower: isOnBatteryPower)
     }
 
     /// Fixed fallback limits; adaptive estimates can only shorten these.
