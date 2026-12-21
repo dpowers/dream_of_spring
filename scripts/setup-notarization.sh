@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-time: store Apple notary credentials in a keychain profile that
-# `xcrun notarytool` can use without prompting. Run this once per machine.
+# `xcrun notarytool` can use without prompting. Optional for manual distribution.
 #
 # Prerequisites:
 #   1. A paid Apple Developer Program membership.
@@ -22,8 +22,8 @@ echo
 IDENTITIES="$(security find-identity -p codesigning -v 2>/dev/null || true)"
 if ! grep -q "Developer ID Application" <<< "$IDENTITIES"; then
     echo "warning: no 'Developer ID Application' certificate found in your keychain." >&2
-    echo "         You can still complete this setup, but package.sh will fail until" >&2
-    echo "         you create one in Xcode → Settings → Accounts → Manage Certificates." >&2
+    echo "         You can still complete this setup. Create a signing certificate" >&2
+    echo "         in Xcode → Settings → Accounts → Manage Certificates." >&2
     echo
 fi
 
@@ -38,5 +38,4 @@ xcrun notarytool store-credentials "$PROFILE_NAME" \
     --password "$APP_PASSWORD"
 
 echo
-echo "Done. scripts/package.sh will now use profile '$PROFILE_NAME'."
-echo "Override with NOTARY_PROFILE=other-name if you ever want a different one."
+echo "Done. Use --keychain-profile '$PROFILE_NAME' with xcrun notarytool."

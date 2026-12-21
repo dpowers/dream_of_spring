@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by the local build and the packaged Install.command.
+# Shared by install.sh and release.sh.
 set -euo pipefail
 
 SOURCE="$1"
@@ -10,7 +10,7 @@ if [[ ! -d "$SOURCE" || -L "$SOURCE" || -L "$DEST" || ( -e "$DEST" && ! -d "$DES
 fi
 
 # Copy before quitting. Stage on the destination volume so both moves are
-# renames, even when the downloaded app is on another disk.
+# renames, even when the build is on another disk.
 STAGE="$(mktemp -d "$2/.dream-of-spring.XXXXXXXX")"
 cleanup() {
     local status=$?

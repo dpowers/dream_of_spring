@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Verify the exported certificate selection and the helper's XPC identity.
-# All signing/build/notary commands are mocked; no keychain or network access.
+# Build and signing commands are mocked; no keychain or network access.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WORK="$(mktemp -d -t dos-package-signing)"
+WORK="$(mktemp -d -t dos-release-signing)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin"
+mkdir -p "$WORK/bin" "$WORK/scripts" "$WORK/Applications"
+cp "$SCRIPT_DIR/../"{release,install-bundle}.sh "$WORK/scripts/"
+echo 'echo quit >> "$SIGNING_LOG"' > "$WORK/scripts/quit-app.sh"
 
 cat > "$WORK/bin/security" <<'MOCK'
 #!/usr/bin/env bash
@@ -20,8 +22,10 @@ set -euo pipefail
 [[ "$1" == archive ]] && exit 0
 while [[ $# -gt 0 ]]; do
     if [[ "$1" == -exportPath ]]; then
-        mkdir -p "$2/Dream Of Spring.app/Contents/MacOS"
-        touch "$2/Dream Of Spring.app/Contents/MacOS/DreamOfSpringLidHelper"
+        binaries="$2/Dream Of Spring.app/Contents/MacOS"
+        mkdir -p "$binaries"
+        touch "$binaries/Dream Of Spring" "$binaries/DreamOfSpringLidHelper"
+        chmod +x "$binaries/"*
         exit 0
     fi
     shift
@@ -64,6 +68,7 @@ case "$1" in
         if [[ "${@: -1}" == */DreamOfSpringLidHelper ]]; then
             [[ "$*" == *'identifier "art.gardenplanner.Dream-Of-Spring.LidHelper"'* ]]
             [[ "$*" == *'certificate leaf[subject.OU] = "TESTTEAM42"'* ]]
+            if [[ "$FAIL_VERIFY" == yes ]]; then exit 73; fi
             echo verified-helper >> "$SIGNING_LOG"
         fi
         ;;
@@ -71,35 +76,29 @@ case "$1" in
 esac
 MOCK
 
-cat > "$WORK/bin/xcrun" <<'MOCK'
-#!/usr/bin/env bash
-case "$*" in
-    'notarytool history --keychain-profile TestNotary') exit 0 ;;
-    'notarytool submit '*) echo 'notarization-reached'; exit 73 ;;
-    *) exit 1 ;;
-esac
-MOCK
-
-cat > "$WORK/bin/ditto" <<'MOCK'
-#!/usr/bin/env bash
-touch "${@: -1}"
-MOCK
 chmod +x "$WORK/bin/"*
 
+export PATH="$WORK/bin:$PATH" DEVELOPER_DIR="$WORK" TMPDIR="$WORK/"
+export TEAM_ID=TESTTEAM42 INSTALL_DIR="$WORK/Applications" SIGNING_LOG="$WORK/signing.log"
 EXPECTED_IDENTITY="$(printf 'exported certificate' | shasum -a 1 | awk '{print $1}')"
-status=0
-env PATH="$WORK/bin:$PATH" DEVELOPER_DIR="$WORK" TMPDIR="$WORK/" \
-    TEAM_ID=TESTTEAM42 NOTARY_PROFILE=TestNotary \
-    EXPECTED_IDENTITY="$EXPECTED_IDENTITY" SIGNING_LOG="$WORK/signing.log" \
-    bash "$SCRIPT_DIR/../package.sh" > "$WORK/output" 2>&1 || status=$?
+export EXPECTED_IDENTITY
+APP="$INSTALL_DIR/Dream Of Spring.app"
 
-if [[ "$status" != 73 ]] || ! grep -Fq notarization-reached "$WORK/output"; then
+status=0
+FAIL_VERIFY=yes "$WORK/scripts/release.sh" > "$WORK/output" 2>&1 || status=$?
+if [[ "$status" != 73 || -e "$APP" ]] || grep -qx quit "$SIGNING_LOG"; then
     cat "$WORK/output" >&2
-    echo "FAIL: packaging did not reach notarization (exit $status)" >&2
+    echo 'FAIL: failed verification must stop before quitting or installing' >&2
     exit 1
 fi
+echo 'PASS: verification failure leaves the running app alone'
+
+: > "$SIGNING_LOG"
+FAIL_VERIFY=no "$WORK/scripts/release.sh"
+[[ -x "$APP/Contents/MacOS/Dream Of Spring" && -x "$APP/Contents/MacOS/DreamOfSpringLidHelper" ]]
+[[ "$(tail -2 "$SIGNING_LOG")" == $'verified-helper\nquit' ]]
+echo 'PASS: the verified release installs directly into the chosen directory'
 [[ "$(grep -c '^signed:' "$WORK/signing.log")" == 2 ]]
-grep -qx verified-helper "$WORK/signing.log"
 grep -q '/DreamOfSpringLidHelper$' "$WORK/signing.log"
 grep -q '/Dream Of Spring.app$' "$WORK/signing.log"
 echo 'PASS: helper and app use the exported certificate fingerprint despite duplicate names'

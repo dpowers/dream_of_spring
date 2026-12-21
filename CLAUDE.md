@@ -65,8 +65,8 @@ Both XPC peers check the signing identity/team; the helper accepts only the
 console user's signed app and exposes fixed operations, not arbitrary commands.
 The final Developer ID signing step must explicitly set the helper identifier
 to `art.gardenplanner.Dream-Of-Spring.LidHelper`. Re-signing a standalone
-executable otherwise defaults to its filename. Packaging checks the XPC
-requirement on every architecture before notarization.
+executable otherwise defaults to its filename. The release script checks the
+XPC requirement on every architecture before installation.
 
 If **Keep Awake timed out** appears, keep the lid open. Choose **Retry Keep
 Awake** to try again without restarting the timer. If the helper still
@@ -215,6 +215,12 @@ actions read current model state, and monitoring continues while the menu is
 open. The status icon observes the model separately from the menu.
 
 ## Build & test
+
+Run `./scripts/release.sh` from the repository root to build with Xcode,
+sign the app and helper with Developer ID Application, and install into
+`/Applications`. This local release skips notarization and ZIP creation.
+The installer quits the running app after staging the replacement. Launch
+the new version with `open "/Applications/Dream Of Spring.app"`.
 
 Run from `Dream Of Spring/` (the directory containing `.xcodeproj`):
 

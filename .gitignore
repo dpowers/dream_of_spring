@@ -1,4 +1,4 @@
-# Distribution artefacts produced by scripts/package.sh
+# Legacy distribution archives
 dist/
 
 # Xcode user-specific state
