@@ -235,6 +235,32 @@ struct ClosedLidFollowUpTests {
         #expect(sensors.sleepCalls == 1)
     }
 
+    /// Paused or set to Never, only the closed lid leads to sleep.
+    @Test func reachingATimeLimitSleepsTheClosedMacAndStaysReleased() {
+        let sensors = closedLid()
+        let program = AppIdentifier.executablePath("/usr/bin/caffeinate")
+        sensors.inputs.blockers = [Blocker(pid: 1, identifier: program, displayName: "caffeinate", reason: "Working",
+                                           participatesInEnforcement: false)]
+        let enforcer = makeEnforcer(sensors)
+        enforcer.closedLidPreferences.set(ClosedLidPermission(), for: program)
+        enforcer.whitelist.setPolicy(.allowUpTo(seconds: 900), for: program)
+        for (time, active, sleeps) in [(0.0, true, 0), (314, true, 0), (315, false, 0), (330, false, 1)] {
+            sensors.uptime = time
+            sensors.inputs.idleSeconds = 600 + time
+            enforcer.tick()
+            #expect(enforcer.closedLidController.isActive == active, "at \(time)")
+            #expect(sensors.sleepCalls == sleeps, "at \(time)")
+        }
+        // Waking resets the idle time without anyone being there.
+        enforcer.prepareForSleep()
+        sensors.inputs.idleSeconds = 0
+        enforcer.didWake()
+        #expect(!enforcer.closedLidController.isActive)
+        sensors.inputs.humanInputCount = 2
+        enforcer.tick()
+        #expect(enforcer.closedLidController.isActive)
+    }
+
     /// Regression: macOS checks a closed lid when power returns, so a plug that
     /// was loose for a second ended an overnight backup.
     @Test func briefPowerLossKeepsProtection() {

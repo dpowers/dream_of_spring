@@ -4,8 +4,8 @@ nonisolated struct EnforcerSnapshot: Equatable, Sendable {
     var idleSeconds: TimeInterval
     var configuredTimeoutSeconds: TimeInterval
     /// True when a full sample found at least one blocker that takes part in
-    /// enforcement. Whitelist exemptions are applied separately, through
-    /// `enforcementDeadlineSeconds`.
+    /// enforcement, or a standalone program with a time limit. Whitelist
+    /// exemptions are applied separately, through `enforcementDeadlineSeconds`.
     var hasActiveBlocker: Bool
     /// True when any process is capturing from a camera or microphone. A
     /// forced sleep would kill the live call/recording, and the processes

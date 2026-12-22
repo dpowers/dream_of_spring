@@ -140,21 +140,46 @@ final class SleepEnforcer {
     /// icon, where "active right now" is too narrow.
     var nonAlwaysAllowedBlockers: [Blocker] {
         blockers.filter { blocker in
-            blocker.participatesInEnforcement &&
+            isEnforced(blocker) &&
                 !blocker.policyIdentifiers.contains { whitelist.policy(for: $0) == .alwaysAllow }
         }
     }
 
     func status(for blocker: Blocker) -> BlockerStatus {
-        BlockerStatus.evaluate(
-            participatesInEnforcement: blocker.participatesInEnforcement,
+        var deadline = whitelist.sleepDeadline(for: blocker.policyIdentifiers, configuredTimeout: configuredTimeoutSeconds)
+        if !blocker.participatesInEnforcement, let own = deadline, let shared = sleepDeadlineSeconds {
+            // A standalone program's limit doesn't postpone other apps' forced sleep.
+            deadline = min(own, shared)
+        }
+        return BlockerStatus.evaluate(
+            participatesInEnforcement: isEnforced(blocker),
             hasPolicy: whitelist.policy(for: blocker.policyIdentifiers) != nil,
-            deadline: whitelist.sleepDeadline(for: blocker.policyIdentifiers, configuredTimeout: configuredTimeoutSeconds),
+            deadline: deadline,
             idleSeconds: idleSeconds,
             closedLidProtected: closedLidLeaseSeconds > 0 && eligibleClosedLidBlockers.contains(blocker),
-            closedLidRemainingSeconds: powerLossGraceRemaining(for: blocker),
+            closedLidRemainingSeconds: [timeLimitRemaining(for: blocker), powerLossGraceRemaining(for: blocker)]
+                .compactMap(\.self).min(),
             batteryRemainingSeconds: batteryPlan?.remainingSeconds,
             forcedSleepRemainingSeconds: sleepDeadlineSeconds.flatMap { $0.isFinite ? max(0, $0 - idleSeconds) : nil })
+    }
+
+    /// "Allow up to…" limits closed-lid protection too. `nil` means no limit.
+    /// Without an idle time a limit can't be kept, so it counts as reached.
+    private func timeLimitRemaining(for blocker: Blocker) -> TimeInterval? {
+        guard case .allowUpTo = whitelist.policy(for: blocker.policyIdentifiers),
+              let deadline = whitelist.sleepDeadline(for: blocker.policyIdentifiers, configuredTimeout: configuredTimeoutSeconds)
+        else { return nil }
+        return idleTimeAvailable ? max(0, deadline - idleSeconds) : 0
+    }
+
+    /// Standalone programs lead to forced sleep only with a time limit, which
+    /// the menu offers together with their closed-lid permission.
+    private func isEnforced(_ blocker: Blocker) -> Bool {
+        if blocker.participatesInEnforcement { return true }
+        guard case .executablePath = blocker.identifier, blocker.requestsSystemSleepPrevention,
+              closedLidPreferences.permission(for: blocker.policyIdentifiers) != nil,
+              case .allowUpTo = whitelist.policy(for: blocker.policyIdentifiers) else { return false }
+        return true
     }
 
     /// Time left for an app whose protection needs the power that was just lost.
@@ -165,13 +190,16 @@ final class SleepEnforcer {
     }
 
     /// Only enforced requests lead to forced sleep, but sleep affects every app
-    /// that is asking, so all their policies count. Older versions offered
-    /// policies for standalone programs too, which never had an effect.
+    /// that is asking, so all their policies count. A standalone program's time
+    /// limit counts only without such an app: it can end that program's request
+    /// but never postpones sleep.
     var sleepDeadlineSeconds: TimeInterval? {
-        guard blockers.contains(where: \.participatesInEnforcement) else { return nil }
+        let enforced = blockers.filter(isEnforced)
+        guard !enforced.isEmpty else { return nil }
         if isMacOSUpdating { return .infinity }
-        let apps = blockers.flatMap(\.policyIdentifiers).filter { if case .bundleID = $0 { true } else { false } }
-        return whitelist.sleepDeadline(for: apps, configuredTimeout: configuredTimeoutSeconds)
+        var identifiers = blockers.flatMap(\.policyIdentifiers).filter { if case .bundleID = $0 { true } else { false } }
+        if !enforced.contains(where: \.participatesInEnforcement) { identifiers += enforced.flatMap(\.policyIdentifiers) }
+        return whitelist.sleepDeadline(for: identifiers, configuredTimeout: configuredTimeoutSeconds)
     }
 
     var isMacOSUpdating: Bool { blockers.contains(where: \.isForMacOSUpdate) }
@@ -187,6 +215,7 @@ final class SleepEnforcer {
         blockers.filter { blocker in
             guard blocker.requestsSystemSleepPrevention,
                   let permission = closedLidPreferences.permission(for: blocker.policyIdentifiers),
+                  timeLimitRemaining(for: blocker) != 0,
                   let battery else { return false }
             return !permission.onlyOnExternalPower || !battery.isOnBatteryPower || hasExternalPower
         }
@@ -227,7 +256,7 @@ final class SleepEnforcer {
 
     private func isActive(blocker: Blocker) -> Bool {
         if batteryPlan?.remainingSeconds == 0 { return true }
-        guard blocker.participatesInEnforcement else { return false }
+        guard isEnforced(blocker) else { return false }
         guard let deadline = whitelist.sleepDeadline(
             for: blocker.policyIdentifiers, configuredTimeout: configuredTimeoutSeconds
         ) else { return false }
@@ -485,7 +514,7 @@ final class SleepEnforcer {
             idleSeconds: idleSeconds,
             configuredTimeoutSeconds: configuredTimeoutSeconds,
             // While someone else uses the Mac, their settings and policies apply.
-            hasActiveBlocker: fullSample && !inputs.anotherUserIsOnConsole && blockers.contains(where: \.participatesInEnforcement),
+            hasActiveBlocker: fullSample && !inputs.anotherUserIsOnConsole && blockers.contains(where: isEnforced),
             isCaptureActive: isCaptureProtected,
             secondsSinceLastSleepAttempt: secondsSinceLastSleepAttempt,
             isPaused: isPaused,

@@ -79,6 +79,8 @@ final class MenuContent: NSObject, NSMenuDelegate {
                 let label: String
                 if case .bundleID = entry.id {
                     label = "\(marker(for: policy))  \(entry.name) \(policySuffix(for: policy))"
+                } else if case .allowUpTo = policy, enforcer.closedLidPreferences.permission(for: [entry.id]) != nil {
+                    label = "\(entry.name) \(policySuffix(for: policy))"
                 } else {
                     label = entry.name
                 }
@@ -458,6 +460,8 @@ final class MenuContent: NSObject, NSMenuDelegate {
             let enabled = enforcer.closedLidPreferences.permission(for: identifiers) == nil
             enforcer.closedLidPreferences.set(enabled ? ClosedLidPermission() : nil,
                 for: identifier, replacing: alternateIdentifiers)
+            // A standalone program's limit has no effect without the permission.
+            if !enabled, case .executablePath = identifier { enforcer.whitelist.remove(identifier) }
             enforcer.closedLidSettingsChanged()
         }
         if let lidPermission {
@@ -469,10 +473,21 @@ final class MenuContent: NSObject, NSMenuDelegate {
             }
             policyMenu.addText("Only while this app asks macOS to stay awake.")
             policyMenu.addText("Battery protection still applies.")
+            if case .bundleID = identifier { policyMenu.addText("“Allow up to” limits this too.") }
         }
-        // Standalone executables never participate in ordinary enforcement.
+        // Standalone programs aren't enforced, so there is nothing to allow
+        // except for as long as they may use the permission above.
         guard case .bundleID = identifier else {
-            if current != nil {
+            if lidPermission != nil {
+                let isLimited = if case .allowUpTo = current { true } else { false }
+                policyMenu.addItem(.separator())
+                policyMenu.addAction("No time limit", checked: !isLimited) { [enforcer] in
+                    enforcer.whitelist.setPolicy(nil, for: identifier)
+                    enforcer.tick()
+                }
+                addTimeLimits(to: policyMenu, identifier: identifier, current: current)
+                policyMenu.addText("Time without keyboard or pointer input, with the lid open or closed.")
+            } else if current != nil {
                 policyMenu.addItem(.separator())
                 policyMenu.addAction("Remove unused whitelist entry") { [enforcer] in
                     enforcer.whitelist.remove(identifier)
@@ -491,8 +506,13 @@ final class MenuContent: NSObject, NSMenuDelegate {
             enforcer.tick()
         }
         policyMenu.addItem(.separator())
+        addTimeLimits(to: policyMenu, identifier: identifier, alternateIdentifiers: alternateIdentifiers, current: current)
+    }
+
+    private func addTimeLimits(to menu: NSMenu, identifier: AppIdentifier,
+                               alternateIdentifiers: [AppIdentifier] = [], current: WhitelistPolicy?) {
         for preset in WhitelistPreset.allowUpToOptions {
-            policyMenu.addAction("Allow up to \(preset.label)", checked: current == .allowUpTo(seconds: preset.seconds)) { [enforcer] in
+            menu.addAction("Allow up to \(preset.label)", checked: current == .allowUpTo(seconds: preset.seconds)) { [enforcer] in
                 enforcer.whitelist.setPolicy(.allowUpTo(seconds: preset.seconds), for: identifier, replacing: alternateIdentifiers)
                 enforcer.tick()
             }

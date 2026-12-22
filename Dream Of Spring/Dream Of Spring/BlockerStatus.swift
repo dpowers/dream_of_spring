@@ -20,8 +20,8 @@ nonisolated enum BlockerStatus: Equatable, Sendable {
         case alwaysAllowed
         case allowedUpTo
         case closedLid
-        /// Ordinary enforcement never forces sleep on account of standalone
-        /// programs or `PreventSystemSleep`.
+        /// Ordinary enforcement never forces sleep on account of
+        /// `PreventSystemSleep` or standalone programs without a time limit.
         case notEnforced
     }
 

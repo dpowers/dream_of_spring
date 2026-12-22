@@ -121,6 +121,76 @@ struct ClosedLidTests {
         #expect(Whitelist(defaults: store).policy(for: id) == .alwaysAllow)
     }
 
+    private let tool = Blocker(pid: 1, identifier: .executablePath("/usr/bin/caffeinate"), displayName: "caffeinate",
+                               reason: "Working", participatesInEnforcement: false)
+
+    @Test(arguments: [false, true])
+    func allowUpToLimitsClosedLidProtection(isApp: Bool) {
+        let sensors = TestSensors(inputs())
+        let blocker = isApp ? sensors.inputs.blockers[0] : tool
+        sensors.inputs.blockers = [blocker]
+        sensors.inputs.idleSeconds = 914
+        let app = enforcer(sensors)
+        app.closedLidPreferences.set(ClosedLidPermission(), for: blocker.identifier)
+        app.whitelist.setPolicy(.allowUpTo(seconds: 900), for: blocker.identifier)
+        app.tick()
+        #expect(app.closedLidLeaseSeconds == 10)
+        #expect(app.status(for: blocker) == .keepingAwake(remainingSeconds: 1, reason: .closedLid))
+        sensors.inputs.idleSeconds = 915
+        app.tick()
+        #expect(app.closedLidLeaseSeconds == 0)
+        #expect(app.status(for: blocker) == .overridden)
+        sensors.inputs.idleSeconds = 0
+        app.tick()
+        #expect(app.closedLidLeaseSeconds == 10)
+        sensors.inputs.idleSeconds = nil
+        app.tick()
+        #expect(app.closedLidLeaseSeconds == 0, "A limit can’t be kept without an idle time")
+        app.whitelist.setPolicy(isApp ? .alwaysAllow : nil, for: blocker.identifier)
+        app.tick()
+        #expect(app.closedLidLeaseSeconds == 10)
+    }
+
+    /// The limit applies with the lid open too, on external power or battery.
+    @Test(arguments: [false, true])
+    func timeLimitOfAStandaloneProgramForcesSleepWithTheLidOpen(onBattery: Bool) {
+        let sensors = TestSensors(inputs())
+        sensors.inputs.blockers = [tool]
+        sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: onBattery)
+        let app = enforcer(sensors)
+        app.batteryPreferences.isEnabled = false
+        app.closedLidPreferences.set(ClosedLidPermission(), for: tool.identifier)
+        app.whitelist.setPolicy(.allowUpTo(seconds: 3600), for: tool.identifier)
+        for (time, sleeps) in [(0.0, 0), (130, 0), (3614, 0), (3615, 1)] {
+            sensors.uptime = time
+            sensors.inputs.idleSeconds = time
+            app.tick()
+            #expect(sensors.sleepCalls == sleeps, "at \(time)")
+        }
+    }
+
+    @Test func timeLimitNeedsThePermissionAndNeverPostponesSleep() {
+        let sensors = TestSensors(inputs())
+        sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: true)
+        sensors.inputs.blockers = [tool]
+        let app = enforcer(sensors)
+        app.whitelist.setPolicy(.allowUpTo(seconds: 3600), for: tool.identifier)
+        app.tick()
+        #expect(app.sleepDeadlineSeconds == nil, "Older versions saved limits that had no effect")
+        app.closedLidPreferences.set(ClosedLidPermission(), for: tool.identifier)
+        #expect(app.sleepDeadlineSeconds == 3615)
+        #expect(app.nonAlwaysAllowedBlockers == [tool])
+        // Not protected on battery, so the other app's shorter deadline applies.
+        sensors.inputs.idleSeconds = 10
+        sensors.inputs.blockers.append(Blocker(pid: 2, identifier: .bundleID("app"), displayName: "App", reason: "Video"))
+        app.tick()
+        #expect(app.sleepDeadlineSeconds == 75)
+        #expect(app.status(for: tool) == .keepingAwake(remainingSeconds: 65, reason: .allowedUpTo))
+        // An app that may always keep the Mac awake still can.
+        app.whitelist.setPolicy(.alwaysAllow, for: .bundleID("app"))
+        #expect(app.sleepDeadlineSeconds == .infinity)
+    }
+
     @Test func onlyPermittedActiveSystemAssertionsQualify() {
         let sensors = TestSensors(inputs())
         let app = enforcer(sensors)

@@ -521,6 +521,40 @@ struct MenuContentTests {
         #expect(fixture.enforcer.closedLidPreferences.permission(for: [program]) != nil)
     }
 
+    @Test func standaloneProgramsOfferTimeLimitsWithTheirPermission() throws {
+        let fixture = Fixture()
+        let program = AppIdentifier.executablePath("/usr/bin/caffeinate")
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: program, displayName: "caffeinate",
+            reason: "Working", participatesInEnforcement: false)]
+        fixture.enforcer.tick()
+        func choose(_ title: String) throws {
+            fixture.open()
+            let menu = try #require(fixture.content.menu.items.first { $0.title.hasPrefix("caffeinate —") }?.submenu)
+            let index = menu.indexOfItem(withTitle: title)
+            try #require(index >= 0, "\(title)")
+            menu.performActionForItem(at: index)
+        }
+        func checked() throws -> [String] {
+            fixture.open()
+            let policies = try #require(fixture.content.menu.item(withTitle: "App policies")?.submenu)
+            return try #require(policies.items.first { $0.title.hasPrefix("caffeinate") }?.submenu)
+                .items.filter { $0.state == .on }.map(\.title)
+        }
+        let permission = "Allow keeping awake with lid closed"
+        try choose(permission)
+        #expect(try checked() == [permission, "Only on external power", "No time limit"])
+        try choose("Allow up to 2 hours")
+        #expect(try checked() == [permission, "Only on external power", "Allow up to 2 hours"])
+        #expect(fixture.content.menu.item(withTitle: "App policies")?.submenu?
+            .item(withTitle: "caffeinate (allow up to 120 min)") != nil)
+        try choose("No time limit")
+        #expect(try checked().last == "No time limit")
+        try choose("Allow up to 1 hour")
+        try choose(permission)
+        #expect(fixture.enforcer.whitelist.policy(for: program) == nil)
+        #expect(fixture.enforcer.closedLidPreferences.permission(for: [program]) == nil)
+    }
+
     @Test func legacyNameOnlyPoliciesCanBeRemoved() throws {
         let fixture = Fixture()
         let name = AppIdentifier.processName("Old app")

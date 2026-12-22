@@ -29,13 +29,18 @@ Under **App policies** (or a current blocker), enable **Allow keeping awake with
 lid closed**. Permissions persist separately from whitelist policies; existing
 whitelists never gain this permission automatically. **Only on external power**
 defaults to on and can be disabled per program. Such protection outlasts the
-power by 15 seconds (20 in the helper), so that a loose plug doesn't end it. An allowed program must hold an
+power by 15 seconds (20 in the helper), so that a loose plug doesn't end it.
+**Allow up to…** is one limit for both lid positions: once the time without
+input reaches it, closed-lid protection ends and ordinary enforcement applies.
+Standalone programs offer it together with this permission. With a limit, they
+lead to forced sleep once it's reached; it never postpones sleep that another
+app's request leads to. An allowed program must hold an
 active `PreventUserIdleSystemSleep` or legacy `NoIdleSleepAssertion`. Merely
 running, display-sleep assertions, capture and meeting detection do not qualify.
 App helpers inherit the containing app's identity. A system service such as
 WebKit's audio process counts as the app macOS holds responsible for it. Standalone programs and
-backup daemons can be selected by their exact resolved executable path; these
-additional rows do not broaden ordinary forced-sleep enforcement.
+backup daemons can be selected by their exact resolved executable path; without
+a time limit, these additional rows do not broaden ordinary forced-sleep enforcement.
 
 An assertion that a standalone program holds for another process
 (`AssertionOnBehalfOfPID`) isn't listed if that process has a row itself, unless
