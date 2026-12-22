@@ -12,6 +12,9 @@ nonisolated final class ClosedLidLease {
     private var phase: Phase
     /// Includes unfinished cleanup that the watchdog must retry.
     var ownsOverride: Bool { phase != .idle }
+    /// Consecutive failures. A helper that keeps failing can restart, because
+    /// the journal lets the new process finish the restoration.
+    private(set) var failedRestorations = 0
     private(set) var expiresAt: TimeInterval = 0
     private(set) var error = ""
     private let readDisabled: () -> Bool?
@@ -69,7 +72,11 @@ nonisolated final class ClosedLidLease {
             }
             guard stillValid() else { return false }
             guard journal(true) else {
-                error = "Keep Awake couldn’t save the settings needed to restore sleep."
+                // The file can exist even if saving it couldn't be confirmed.
+                // Left behind, it would make the next helper clear an override
+                // that belongs to another app.
+                phase = .removingJournal
+                if release() { error = "Keep Awake couldn’t save the settings needed to restore sleep." }
                 return false
             }
             phase = .removingJournal
@@ -108,9 +115,11 @@ nonisolated final class ClosedLidLease {
         if phase != .removingJournal {
             phase = .restoring
             guard writeDisabled(false), readDisabled() == false else {
+                failedRestorations += 1
                 error = "Couldn’t restore normal sleep. The helper will try again."
                 return false
             }
+            failedRestorations = 0
             // A later retry must not change a setting that another utility
             // may have acquired after we verified restoration.
             phase = .removingJournal

@@ -12,9 +12,7 @@ struct SleepRestorationTests {
 
     @Test(arguments: Change.allCases)
     func delayedReleaseRechecksAutomaticSleep(_ change: Change) throws {
-        let suite = "SleepRestorationTests." + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let blocker = Blocker(pid: 123, identifier: .bundleID("player"), displayName: "Player", reason: "Video")
         let sensors = TestSensors(EnforcerReadings(idleSeconds: 900,
             settings: PowerSettings(timeoutSeconds: 60, source: "AC Power"), blockers: [blocker],
@@ -59,7 +57,8 @@ struct SleepRestorationTests {
     @Test func timedPauseSurvivesWallClockChanges() {
         let sensors = TestSensors(EnforcerReadings(idleSeconds: 0, settings: nil, blockers: []))
         let date = Date(timeIntervalSince1970: 1_000_000)
-        let enforcer = SleepEnforcer(startAutomatically: false, uptime: { sensors.uptime },
+        let enforcer = SleepEnforcer(whitelist: Whitelist(defaults: MemoryDefaults()), batteryPreferences: .isolated(),
+            closedLidPreferences: .isolated(), startAutomatically: false, uptime: { sensors.uptime },
             wallClock: { date.addingTimeInterval(sensors.uptime == 895 ? 3600 : 0) },
             readInputs: { sensors.inputs })
         enforcer.pause(for: 900)

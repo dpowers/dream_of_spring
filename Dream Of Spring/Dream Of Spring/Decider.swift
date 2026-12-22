@@ -21,6 +21,8 @@ nonisolated struct EnforcerSnapshot: Equatable, Sendable {
     var batteryIdleSeconds: TimeInterval = 0
     var batteryIdleLimitSeconds: TimeInterval? = nil
     var isClosedLidProtected: Bool = false
+    /// Closed-lid protection ended with the lid closed; see `ClosedLidSleepMonitor`.
+    var isLidCloseDue: Bool = false
 }
 
 nonisolated enum EnforcerAction: Equatable, Sendable {
@@ -41,6 +43,9 @@ nonisolated enum Decider {
             return .requestSleep
         }
         if s.isClosedLidProtected { return .doNothing }
+        // What macOS would have done when the lid closed, whatever the pause,
+        // policies, blockers or sleep timer.
+        if s.isLidCloseDue { return .requestSleep }
         if s.isPaused { return .doNothing }
         if s.configuredTimeoutSeconds == 0 { return .doNothing }
         if s.isCaptureActive || s.isMeetingProtected { return .doNothing }

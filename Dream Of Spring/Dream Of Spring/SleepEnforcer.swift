@@ -24,6 +24,13 @@ final class SleepEnforcer {
     private(set) var lidState: LidState = .unavailable
     private(set) var closedLidLeaseSeconds: TimeInterval = 0
     private(set) var closedLidSuspended = false
+    private(set) var isTooHotForKeepAwake = false
+    private(set) var isSleepDisabledElsewhere = false
+    private var lidMonitor = ClosedLidSleepMonitor()
+    private var lastExternalPowerAt: TimeInterval?
+    private var hasExternalPower = false
+    private var lastCallAt: TimeInterval?
+    private var idleTimerNeedsRestart = false
     private var keepAwakeDeadline: TimeInterval?
     var keepAwakeRemaining: TimeInterval? {
         keepAwakeDeadline.map { max(0, $0 - uptime()) }
@@ -59,7 +66,12 @@ final class SleepEnforcer {
     private var lastSleepAttemptUptime: TimeInterval?
     // A failed Sleep Now must stay visible even if there are no blockers.
     // A failed release means we never sent the sleep request to macOS.
-    private(set) var sleepFailure: String?
+    private(set) var sleepFailure: String? {
+        didSet { if let sleepFailure { lastSleepFailure = "\(sleepFailure) (\(wallClock().ISO8601Format()))" } }
+    }
+    /// Kept for diagnostics: opening the menu takes user input, which ends the
+    /// need for sleep and so clears `sleepFailure`.
+    private var lastSleepFailure: String?
     private var failedManualSleep = false
     private(set) var isPaused: Bool = false
     private var pauseDeadline: TimeInterval?
@@ -68,6 +80,7 @@ final class SleepEnforcer {
     let whitelist: Whitelist
     private let readInputs: @MainActor () -> EnforcerReadings
     private let requestSleep: @MainActor () -> Bool
+    private let restartIdleTimer: @MainActor () -> Void
 
     private let startAutomatically: Bool
     @ObservationIgnored private var pollTask: Task<Void, Never>?
@@ -90,7 +103,8 @@ final class SleepEnforcer {
         requestSleep: @MainActor @escaping () -> Bool = {
             print("[Dream Of Spring] would call IOPMSleepSystem now")
             return true
-        }
+        },
+        restartIdleTimer: @MainActor @escaping () -> Void = {}
     ) {
         self.whitelist = whitelist ?? Whitelist()
         self.batteryPreferences = batteryPreferences ?? BatteryPreferences()
@@ -98,6 +112,7 @@ final class SleepEnforcer {
         self.closedLidController = closedLidController ?? ClosedLidController(disabled: !startAutomatically || EnforcementRuntime.isDisabled)
         self.sleepTimers = sleepTimers ?? SleepTimerController(disabled: !startAutomatically || EnforcementRuntime.isDisabled)
         self.requestSleep = requestSleep
+        self.restartIdleTimer = restartIdleTimer
         self.readInputs = readInputs ?? { [controller = self.closedLidController] in
             EnforcerReadings.read(ownLeaseActive: controller.hasOutstandingLease)
         }
@@ -137,11 +152,35 @@ final class SleepEnforcer {
             deadline: whitelist.sleepDeadline(for: blocker.policyIdentifiers, configuredTimeout: configuredTimeoutSeconds),
             idleSeconds: idleSeconds,
             closedLidProtected: closedLidLeaseSeconds > 0 && eligibleClosedLidBlockers.contains(blocker),
-            batteryRemainingSeconds: batteryPlan?.remainingSeconds)
+            closedLidRemainingSeconds: powerLossGraceRemaining(for: blocker),
+            batteryRemainingSeconds: batteryPlan?.remainingSeconds,
+            forcedSleepRemainingSeconds: sleepDeadlineSeconds.flatMap { $0.isFinite ? max(0, $0 - idleSeconds) : nil })
     }
 
+    /// Time left for an app whose protection needs the power that was just lost.
+    private func powerLossGraceRemaining(for blocker: Blocker) -> TimeInterval? {
+        guard battery?.isOnBatteryPower == true, let lastExternalPowerAt,
+              closedLidPreferences.permission(for: blocker.policyIdentifiers)?.onlyOnExternalPower == true else { return nil }
+        return max(0, lastExternalPowerAt + ClosedLidService.powerLossGraceSeconds - uptime())
+    }
+
+    /// Only enforced requests lead to forced sleep, but sleep affects every app
+    /// that is asking, so all their policies count. Older versions offered
+    /// policies for standalone programs too, which never had an effect.
     var sleepDeadlineSeconds: TimeInterval? {
-        whitelist.sleepDeadline(for: blockers.filter(\.participatesInEnforcement).flatMap(\.policyIdentifiers), configuredTimeout: configuredTimeoutSeconds)
+        guard blockers.contains(where: \.participatesInEnforcement) else { return nil }
+        if isMacOSUpdating { return .infinity }
+        let apps = blockers.flatMap(\.policyIdentifiers).filter { if case .bundleID = $0 { true } else { false } }
+        return whitelist.sleepDeadline(for: apps, configuredTimeout: configuredTimeoutSeconds)
+    }
+
+    var isMacOSUpdating: Bool { blockers.contains(where: \.isForMacOSUpdate) }
+
+    /// Leaves out rows that repeat another one, unless their own permission is
+    /// what protects the Mac.
+    var listedBlockers: [Blocker] {
+        let eligible = Set(eligibleClosedLidBlockers)
+        return blockers.filter { !$0.duplicatesClient || eligible.contains($0) }
     }
 
     var eligibleClosedLidBlockers: [Blocker] {
@@ -149,13 +188,24 @@ final class SleepEnforcer {
             guard blocker.requestsSystemSleepPrevention,
                   let permission = closedLidPreferences.permission(for: blocker.policyIdentifiers),
                   let battery else { return false }
-            return !permission.onlyOnExternalPower || !battery.isOnBatteryPower
+            return !permission.onlyOnExternalPower || !battery.isOnBatteryPower || hasExternalPower
         }
     }
 
     /// Reserve the menu bar warning for an actual request that the helper can't honor.
     var closedLidNeedsAttention: Bool {
         closedLidLeaseSeconds > 0 && (!closedLidController.canUseHelper || closedLidController.hasFailure)
+    }
+
+    /// True while something other than an app's own policy stops forced sleep,
+    /// so no per-app deadline applies. The quiet wait after a call has its own
+    /// countdown and doesn't count.
+    var isForcedSleepOnHold: Bool {
+        if isSleepDisabledElsewhere { return true }
+        guard batteryPlan?.remainingSeconds != 0 else { return false }
+        return isPaused || !hasValidSettings || configuredTimeoutSeconds == 0 || !idleTimeAvailable
+            || closedLidLeaseSeconds > 0 || isMacOSUpdating
+            || [cameraActivity, microphoneActivity, meetingActivity].contains { $0 != .inactive }
     }
 
     var effectiveSleepRemainingSeconds: TimeInterval? {
@@ -167,7 +217,8 @@ final class SleepEnforcer {
     }
 
     var batteryWarningPlan: BatteryPlan? {
-        guard let plan = batteryPlan,
+        // macOS refuses sleep while something else has turned it off.
+        guard let plan = batteryPlan, !isSleepDisabledElsewhere,
               effectiveSleepRemainingSeconds == plan.remainingSeconds else { return nil }
         // Don't promise a battery countdown when the ordinary sleep deadline
         // will act sooner. Those earlier settings still take precedence.
@@ -212,6 +263,12 @@ final class SleepEnforcer {
         // registry still reports the old idle duration.
         let interacted = previousInputCount != nil && previousInputCount != inputs.humanInputCount
         evaluate(inputs, fullSample: true, interactedDuringRelease: interacted)
+    }
+
+    /// Full samples can be thirty seconds apart. Don't open the menu on a list
+    /// of apps and idle times that old.
+    func refreshForMenu() {
+        if uptime() - lastFullSampleUptime >= 2 { tick() }
     }
 
     func batterySettingsChanged() { tick() }
@@ -301,7 +358,7 @@ final class SleepEnforcer {
                 self.sampleForEnforcement(previousInputCount: inputCount)
                 return
             }
-            if !manual && self.startAutomatically && PowerSafetyReadings.humanActivity().count != inputCount { return }
+            if !manual && self.startAutomatically && PowerInfo.humanActivity().count != inputCount { return }
             let accepted = self.requestSleep()
             self.failedManualSleep = manual && !accepted
             self.sleepFailure = accepted ? nil : (manual
@@ -317,6 +374,9 @@ final class SleepEnforcer {
         pendingSleepID = nil
         sleepFailure = nil
         suspendClosedLidProtection()
+        idleTimerNeedsRestart = false
+        // Whatever happens to the lid from here is up to macOS.
+        lidMonitor = ClosedLidSleepMonitor()
         isSleeping = true
         pollTask?.cancel()
         warningController?.hide()
@@ -325,6 +385,7 @@ final class SleepEnforcer {
 
     func didWake() {
         isSleeping = false
+        lidMonitor = ClosedLidSleepMonitor()
         // Time asleep is not confirmed camera, microphone or meeting inactivity.
         captureClearance = ActivityClearance()
         meetingClearance = ActivityClearance()
@@ -354,8 +415,15 @@ final class SleepEnforcer {
         batteryProtection.update(battery: battery, idle: inputs.humanIdleSeconds ?? idleSeconds,
                                  inputCount: inputs.humanInputCount, now: uptime(),
                                  enabled: batteryPreferences.isEnabled, reserve: batteryPreferences.reservePercentage)
+        if battery?.isOnBatteryPower == false { lastExternalPowerAt = uptime() }
+        // Protection already wanted gets a short grace period; see
+        // `powerLossGraceSeconds`. The helper refuses to start it on battery.
+        hasExternalPower = closedLidLeaseSeconds > 0
+            && lastExternalPowerAt.map { uptime() - $0 < ClosedLidService.powerLossGraceSeconds } ?? false
         blockers = inputs.blockers
         lidState = inputs.lidState
+        isTooHotForKeepAwake = inputs.isTooHotForKeepAwake
+        isSleepDisabledElsewhere = inputs.isSleepDisabledElsewhere
         if closedLidSuspended, let previous = suspendedInputCount,
            let current = inputs.humanInputCount, previous != current {
             closedLidSuspended = false
@@ -365,13 +433,24 @@ final class SleepEnforcer {
         let eligible = inputs.assertionsAvailable ? eligibleClosedLidBlockers : []
         closedLidLeaseSeconds = ClosedLidPolicy.leaseSeconds(lid: lidState, battery: battery,
             remainingBatterySeconds: batteryPlan?.remainingSeconds,
-            suspended: closedLidSuspended || sleepRequestPending || isTerminating,
+            suspended: closedLidSuspended || sleepRequestPending || isTerminating || isTooHotForKeepAwake,
             hasEligibleAssertion: !eligible.isEmpty, timerRemaining: remaining)
+        // Before the update below, which can release the override at once.
+        lidMonitor.update(overrideHeld: closedLidController.hasOutstandingLease, protectionWanted: closedLidLeaseSeconds > 0,
+            lid: lidState, closingCausesSleep: inputs.closingLidCausesSleep,
+            externalDisplay: inputs.externalDisplayOnline,
+            anotherAppAsks: !inputs.assertionsAvailable || blockers.contains(where: \.participatesInEnforcement), now: uptime())
         closedLidController.update(seconds: closedLidLeaseSeconds,
             allowOnBattery: keepAwakeDeadline != nil || eligible.contains {
                 closedLidPreferences.permission(for: $0.policyIdentifiers)?.onlyOnExternalPower == false
             },
             protectBattery: batteryPreferences.isEnabled, reserve: batteryPreferences.reservePercentage)
+        if closedLidController.hasOutstandingLease {
+            idleTimerNeedsRestart = true
+        } else if idleTimerNeedsRestart, closedLidLeaseSeconds == 0, !sleepRequestPending {
+            idleTimerNeedsRestart = false
+            restartIdleTimer()
+        }
         cameraActivity = inputs.cameraActivity
         microphoneActivity = inputs.microphoneActivity
         lastSampleAt = wallClock()
@@ -395,11 +474,18 @@ final class SleepEnforcer {
         isCaptureProtected = !captureClearance.permitsSleep(
             state: captureState, uptime: sampleUptime)
 
+        // Like all other forced sleep, never cut off a call or recording, even
+        // if it lets go of the microphone for a moment. Only full samples check
+        // the camera and microphone.
+        if captureState == .active || meetingActivity == .active { lastCallAt = sampleUptime }
+        let isInCall = lastCallAt.map { sampleUptime - $0 < ActivityClearance.quietSeconds } ?? false
+        let isLidCloseDue = fullSample && lidMonitor.isDue(now: uptime(), idleSeconds: inputs.idleSeconds) && !isInCall
         let active = activeBlockers
         let snapshot = EnforcerSnapshot(
             idleSeconds: idleSeconds,
             configuredTimeoutSeconds: configuredTimeoutSeconds,
-            hasActiveBlocker: fullSample && blockers.contains(where: \.participatesInEnforcement),
+            // While someone else uses the Mac, their settings and policies apply.
+            hasActiveBlocker: fullSample && !inputs.anotherUserIsOnConsole && blockers.contains(where: \.participatesInEnforcement),
             isCaptureActive: isCaptureProtected,
             secondsSinceLastSleepAttempt: secondsSinceLastSleepAttempt,
             isPaused: isPaused,
@@ -407,13 +493,14 @@ final class SleepEnforcer {
             isMeetingProtected: isMeetingProtected,
             batteryIdleSeconds: batteryPlan?.idleSeconds ?? 0,
             batteryIdleLimitSeconds: batteryIdleLimitSeconds,
-            isClosedLidProtected: closedLidLeaseSeconds > 0
+            isClosedLidProtected: closedLidLeaseSeconds > 0,
+            isLidCloseDue: isLidCloseDue && !inputs.anotherUserIsOnConsole
         )
         lastDecision = interactedDuringRelease ? .doNothing : Decider.decide(snapshot)
         if lastDecision == .requestSleep {
             Self.logger.info("Forcing sleep — idle=\(Int(self.idleSeconds), privacy: .public)s timeout=\(Int(self.configuredTimeoutSeconds), privacy: .public)s active-blockers=\(active.count, privacy: .public)")
             performSleepRequest()
-        } else if !failedManualSleep && active.isEmpty && batteryPlan?.remainingSeconds != 0 {
+        } else if !failedManualSleep && active.isEmpty && batteryPlan?.remainingSeconds != 0 && lidMonitor.dueAt == nil {
             // Nothing is keeping the Mac awake any more (user returned, or the
             // blocker released its assertion), so a prior failure is stale —
             // clear it rather than showing the warning until the next attempt.
@@ -430,6 +517,7 @@ final class SleepEnforcer {
         if let remaining = keepAwakeRemaining {
             base = min(ClosedLidService.pollSeconds, remaining)
         }
+        if let due = lidMonitor.dueAt, due > uptime() { base = min(base, due - uptime()) }
         guard let plan = batteryPlan else { return base }
         let remaining = plan.remainingSeconds
         if remaining > 60 { return min(base, remaining - 60) }
@@ -446,8 +534,11 @@ final class SleepEnforcer {
         let delay = min(nextPollSeconds, max(0, lastFullSampleUptime + 30 - uptime()))
         pollTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard let self else { return }
-            if self.uptime() - self.lastFullSampleUptime >= 30 || self.latestInputs == nil || self.keepAwakeRemaining == 0 {
+            // A poll can already be due when sleep or quitting begins. It
+            // must not restart protection that was just released.
+            guard let self, !Task.isCancelled, !self.isSleeping, !self.isTerminating else { return }
+            let lidCloseIsDue = self.lidMonitor.dueAt.map { $0 > self.lastFullSampleUptime && $0 <= self.uptime() } ?? false
+            if self.uptime() - self.lastFullSampleUptime >= 30 || self.latestInputs == nil || self.keepAwakeRemaining == 0 || lidCloseIsDue {
                 self.tick()
             } else if let inputs = self.latestInputs {
                 self.evaluate(inputs.refreshingBatteryAndInput(refreshAssertions: !self.closedLidPreferences.permissions.isEmpty), fullSample: false)
@@ -480,13 +571,13 @@ final class SleepEnforcer {
         Capture protected: \(isCaptureProtected); quiet time remaining: \(captureQuietSecondsRemaining)s
         Last capture wait reset: \(lastCaptureResetReason) at \(lastCaptureResetAt?.ISO8601Format() ?? "startup")
         Meeting: \(meetingActivity.rawValue); protected: \(isMeetingProtected); quiet time remaining: \(meetingQuietSecondsRemaining)s
-        Lid: \(lidState.rawValue); permission count: \(closedLidPreferences.permissions.count); lease: \(closedLidLeaseSeconds)s
+        Lid: \(lidState.rawValue); sleep for closed lid due: \(lidMonitor.dueAt.map { String($0 - uptime()) + "s" } ?? "no"); permission count: \(closedLidPreferences.permissions.count); lease: \(closedLidLeaseSeconds)s
         Keep-awake timer: \(keepAwakeRemaining.map { String($0) + "s" } ?? "off")
         Closed-lid protection active: \(closedLidController.isActive); helper: \(closedLidController.message)
         Last timer change error: \(sleepTimers.failure ?? "none")
         Decision: \(lastDecision)
         Last request sent to macOS: \(lastSleepAttemptAt?.ISO8601Format() ?? "none")
-        Sleep error: \(sleepFailure ?? "none")
+        Last sleep error: \(lastSleepFailure ?? "none")
         Blockers:
         \(assertionsAvailable ? (blockerLines.isEmpty ? "none" : blockerLines) : "unavailable")
         """

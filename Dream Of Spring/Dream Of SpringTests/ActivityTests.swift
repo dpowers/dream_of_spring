@@ -69,8 +69,9 @@ struct ActivityTests {
         let sensors = TestSensors(EnforcerReadings(idleSeconds: 900,
             settings: PowerSettings(timeoutSeconds: 600, source: "AC Power"),
             blockers: [Blocker(pid: 1, identifier: .bundleID("browser"), displayName: "Browser", reason: "Playback")]))
-        let wl = Whitelist(defaults: UserDefaults(suiteName: "ActivityTests." + UUID().uuidString)!)
-        let enforcer = SleepEnforcer(whitelist: wl, startAutomatically: false, uptime: { sensors.uptime },
+        let wl = Whitelist(defaults: MemoryDefaults())
+        let enforcer = SleepEnforcer(whitelist: wl, batteryPreferences: .isolated(),
+            closedLidPreferences: .isolated(), startAutomatically: false, uptime: { sensors.uptime },
             wallClock: { Date(timeIntervalSince1970: sensors.uptime) },
             readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return true })
         enforcer.tick()
@@ -94,8 +95,9 @@ struct ActivityTests {
             settings: PowerSettings(timeoutSeconds: 600, source: "AC Power"),
             blockers: [Blocker(pid: 1, identifier: .bundleID("browser"), displayName: "Browser", reason: "Playback")],
             microphoneActivity: .active))
-        let wl = Whitelist(defaults: UserDefaults(suiteName: "ActivityTests." + UUID().uuidString)!)
-        let enforcer = SleepEnforcer(whitelist: wl, startAutomatically: false, uptime: { sensors.uptime },
+        let wl = Whitelist(defaults: MemoryDefaults())
+        let enforcer = SleepEnforcer(whitelist: wl, batteryPreferences: .isolated(),
+            closedLidPreferences: .isolated(), startAutomatically: false, uptime: { sensors.uptime },
             readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return true })
         enforcer.tick()
         sensors.inputs.microphoneActivity = .unknown; sensors.uptime = 30; enforcer.tick()

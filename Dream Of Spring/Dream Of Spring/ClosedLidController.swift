@@ -55,7 +55,9 @@ final class ClosedLidController {
     }
 
     init(disabled: Bool = EnforcementRuntime.isDisabled, transport: Transport? = nil,
-         requestTimeout: Duration = .seconds(3),
+         // Longer than the helper needs when pmset is slow, first to disable
+         // sleep and then to restore it. Giving up sooner undoes a success.
+         requestTimeout: Duration = .seconds(7),
          uptime: @MainActor @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          normalSleepRestored: (@MainActor () -> Bool)? = nil,
          readServiceStatus: (@MainActor () -> SMAppService.Status)? = nil,
@@ -89,8 +91,7 @@ final class ClosedLidController {
     func prepareSupport() {
         guard !disabled, let readServiceStatus else { return }
         do {
-            let status = readServiceStatus()
-            if status == .notRegistered || status == .notFound { try registerService() }
+            if Self.isMissing(readServiceStatus()) { try registerService() }
             refreshSupport()
             Logger(subsystem: ClosedLidService.name, category: "Setup").info("Background helper status: \(self.serviceStatus?.rawValue ?? -1)")
         } catch {
@@ -103,6 +104,12 @@ final class ClosedLidController {
             Logger(subsystem: ClosedLidService.name, category: "Setup").error("Closed-lid registration failed: \(String(describing: error), privacy: .public)")
         }
     }
+
+    /// macOS reports either status after a service is removed.
+    private static func isMissing(_ status: SMAppService.Status?) -> Bool {
+        status == .notRegistered || status == .notFound
+    }
+    private var registrationIsMissing: Bool { Self.isMissing(serviceStatus) }
 
     func openApprovalSettings() {
         refreshSupport()
@@ -129,10 +136,10 @@ final class ClosedLidController {
             prepareSupport()
             // macOS can briefly reject registration after unregister completes.
             // Retry once only if the service is still absent.
-            if serviceStatus == .notRegistered {
+            if registrationIsMissing {
                 try await Task.sleep(for: .seconds(1))
                 refreshSupport()
-                if serviceStatus == .notRegistered { prepareSupport() }
+                if registrationIsMissing { prepareSupport() }
             }
         } catch {
             refreshSupport()
@@ -165,7 +172,10 @@ final class ClosedLidController {
         }
     }
 
-    private var needsRelease: Bool { hasOutstandingLease || releaseFailed || uptime() < possiblyActiveUntil }
+    /// An unanswered renewal may have taken effect. Its lease expiring isn't
+    /// proof that sleep was restored: the helper can stop responding while it
+    /// holds the override. Only a confirmation clears `possiblyActiveUntil`.
+    private var needsRelease: Bool { hasOutstandingLease || releaseFailed || possiblyActiveUntil > 0 }
 
     private func discardConnection() {
         if let inFlight, inFlight.seconds > 0 {

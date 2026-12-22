@@ -21,6 +21,12 @@ nonisolated enum ClosedLidService {
     static let plistName = name + ".plist"
     static let maximumLeaseSeconds: TimeInterval = 10
     static let pollSeconds: TimeInterval = 2
+    /// How long protection limited to external power outlasts that power. A
+    /// loose plug or a dock can drop it for a second, and macOS puts a closed,
+    /// unprotected Mac to sleep as soon as the power returns.
+    static let powerLossGraceSeconds: TimeInterval = 15
+    /// Longer in the helper, so that the app ends protection first.
+    static let helperPowerLossGraceSeconds: TimeInterval = 20
     static var appRequirement: String? { requirement(identifier: "art.gardenplanner.Dream-Of-Spring") }
     static var helperRequirement: String? { requirement(identifier: name) }
 

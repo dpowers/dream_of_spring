@@ -8,6 +8,8 @@ final class MenuContent: NSObject, NSMenuDelegate {
     let enforcer: SleepEnforcer
     let launchAtLogin: LaunchAtLogin
     let menu = NSMenu()
+    private var isOpen = false
+    private var isPrepared = false
 
     init(enforcer: SleepEnforcer, launchAtLogin: LaunchAtLogin) {
         self.enforcer = enforcer
@@ -17,11 +19,30 @@ final class MenuContent: NSObject, NSMenuDelegate {
         menu.delegate = self
     }
 
+    /// AppKit asks for items here, before opening. It must not get new ones
+    /// while the menu is open, even if something else inspects the menu.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu, !isOpen else { return }
+        prepare()
+        isPrepared = true
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        isOpen = true
+        if !isPrepared { prepare() }
+        isPrepared = false
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu { isOpen = false }
+    }
+
+    private func prepare() {
         launchAtLogin.refresh()
         enforcer.closedLidController.refreshSupport()
         enforcer.sleepTimers.refresh()
+        enforcer.refreshForMenu()
         menu.removeAllItems()
         populate(menu)
     }
@@ -29,7 +50,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
     private func populate(_ menu: NSMenu) {
         addHelperWarning(to: menu)
         addStatus(to: menu)
-        if !enforcer.blockers.isEmpty || enforcer.keepAwakeRemaining == nil {
+        if !enforcer.listedBlockers.isEmpty || !enforcer.assertionsAvailable || enforcer.keepAwakeRemaining == nil {
             menu.addItem(.separator())
             addBlockers(to: menu)
         }
@@ -168,11 +189,17 @@ final class MenuContent: NSObject, NSMenuDelegate {
     private func addStatus(to menu: NSMenu) {
         if enforcer.hasValidSettings {
             menu.addText(timerLine)
-        } else {
+        } else if !enforcer.isSleepDisabledElsewhere {
             addIssue("Can’t read the sleep timer. Forced sleep is on hold.", to: menu)
         }
+        // macOS also refuses requested sleep while it's turned off.
+        if enforcer.isSleepDisabledElsewhere {
+            addIssue("Sleep is turned off, perhaps by another keep-awake app. Forced sleep is on hold.", to: menu)
+        }
         if let failure = enforcer.sleepFailure { addIssue(failure, to: menu) }
-        if enforcer.batteryWarningPlan != nil || (enforcer.keepAwakeRemaining == nil && enforcer.sleepFailure == nil) {
+        // A timer that can't protect the Mac must not hide what happens instead.
+        let timerApplies = enforcer.keepAwakeRemaining != nil && enforcer.closedLidLeaseSeconds > 0
+        if enforcer.batteryWarningPlan != nil || (!timerApplies && enforcer.sleepFailure == nil) {
             switch statusLine {
             case .info(let text): menu.addText(text)
             case .issue(let message): addIssue(message, to: menu)
@@ -193,6 +220,10 @@ final class MenuContent: NSObject, NSMenuDelegate {
                 menu.addText("Closed-lid protection suspended until your next input")
             } else if enforcer.battery == nil {
                 addIssue("Keep Awake needs a battery reading.", to: menu)
+            } else if enforcer.isTooHotForKeepAwake {
+                addIssue("Keep Awake is on hold. Let your Mac cool down.", to: menu)
+            } else if enforcer.battery?.isTooLowForKeepAwake == true {
+                addIssue("The battery is too low for Keep Awake. Connect power.", to: menu)
             } else if !helper.isActive && enforcer.closedLidLeaseSeconds > 0 {
                 addIssue("Keep Awake is waiting for confirmation. Keep the lid open.", to: menu)
             }
@@ -203,18 +234,37 @@ final class MenuContent: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Two groups instead of per-row icons: apps whose requests Dream Of Spring
-    /// is overriding, and apps a policy currently lets keep the Mac awake.
+    /// Groups instead of per-row icons: apps whose requests Dream Of Spring is
+    /// overriding, apps a policy currently lets keep the Mac awake, and, while
+    /// forced sleep is on hold, apps that are simply asking.
     private func addBlockers(to menu: NSMenu) {
         guard enforcer.assertionsAvailable else {
             addIssue("Couldn’t check which apps are blocking sleep", to: menu)
             return
         }
-        guard !enforcer.blockers.isEmpty else {
-            menu.addText("Nothing is blocking sleep")
+        let blockers = enforcer.listedBlockers
+        guard !blockers.isEmpty else {
+            menu.addText("No apps are asking to keep the Mac awake")
             return
         }
-        let rows = enforcer.blockers.map { (blocker: $0, status: enforcer.status(for: $0)) }
+        let rows = blockers.map { (blocker: $0, status: enforcer.status(for: $0)) }
+        if enforcer.isForcedSleepOnHold {
+            // Policies and their time limits have no effect now. Only
+            // closed-lid protection still depends on the app.
+            let protected = rows.filter { $0.status.isClosedLid }
+            let asking = rows.filter { !$0.status.isClosedLid }
+            if !protected.isEmpty {
+                menu.addText("Keeping the Mac awake:")
+                for row in protected {
+                    addBlockerRow(row.blocker, detail: keepingAwakeDetail(row.status), to: menu)
+                }
+            }
+            if !asking.isEmpty {
+                menu.addText("Asking to keep the Mac awake:")
+                for row in asking { addBlockerRow(row.blocker, detail: nil, to: menu) }
+            }
+            return
+        }
         let keepingAwake = rows.filter(\.status.isKeepingAwake)
         let overridden = rows.filter { !$0.status.isKeepingAwake }
         if !keepingAwake.isEmpty {
@@ -237,6 +287,10 @@ final class MenuContent: NSObject, NSMenuDelegate {
     private func addBlockerRow(_ blocker: Blocker, detail: String?, to menu: NSMenu) {
         var label = "\(blocker.displayName) — \(blocker.reason)"
         if let detail { label += " · \(detail)" }
+        guard blocker.acceptsPolicy else {
+            menu.addText(label)
+            return
+        }
         addPolicyMenu(to: menu, identifier: blocker.identifier,
                       alternateIdentifiers: blocker.alternateIdentifiers, label: label)
     }
@@ -326,7 +380,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
             battery.addItem(.separator())
             battery.addText("Recent drain: ~\(String(format: "%.1f", rate)) percentage points/hour")
         }
-        if let plan = enforcer.batteryPlan {
+        if let plan = enforcer.batteryPlan, !enforcer.isSleepDisabledElsewhere {
             battery.addText("Without interaction: \(format(seconds: plan.remainingSeconds)) remaining")
             if plan.reason == .approachingReserve {
                 battery.addText("Allowance shortened to protect your reserve")
@@ -470,7 +524,7 @@ final class MenuContent: NSObject, NSMenuDelegate {
             case .lowBattery: "low battery"
             case .criticalBattery: "critical battery"
             }
-            return .info("Status: \(reason) — sleep in \(format(seconds: plan.remainingSeconds))")
+            return .info("Status: \(reason) — sleep within \(format(seconds: plan.remainingSeconds))")
         }
         // The first item already explains the helper failure.
         if enforcer.closedLidNeedsAttention { return nil }
@@ -484,7 +538,8 @@ final class MenuContent: NSObject, NSMenuDelegate {
             }
             return .info("Status: paused")
         }
-        guard enforcer.hasValidSettings else { return nil }
+        // Already explained above.
+        guard enforcer.hasValidSettings, !enforcer.isSleepDisabledElsewhere else { return nil }
         if enforcer.configuredTimeoutSeconds == 0 {
             return .info("Automatic sleep is set to Never")
         }
@@ -515,7 +570,11 @@ final class MenuContent: NSObject, NSMenuDelegate {
             return .info("Call safety wait · \(format(seconds: enforcer.meetingQuietSecondsRemaining)) left")
         }
         guard let deadline = enforcer.sleepDeadlineSeconds else {
-            return .info("macOS controls when your Mac sleeps")
+            return .info(enforcer.listedBlockers.isEmpty ? "macOS controls when your Mac sleeps"
+                : "Status: won’t force sleep for these programs")
+        }
+        if enforcer.isMacOSUpdating {
+            return .info("Status: macOS is preparing an update — won’t force sleep")
         }
         guard deadline.isFinite else {
             return .info("An allowed app is keeping your Mac awake")

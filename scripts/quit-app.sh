@@ -7,7 +7,9 @@ if ! osascript -e 'tell application id "art.gardenplanner.Dream-Of-Spring" to qu
     # The helper releases on XPC disconnect, with a ten-second lease as backup.
     sleep 12
 fi
-for attempt in {1..20}; do
+# The app can wait 7 s for a renewal, 7 s for its release, and then 11 s for the
+# helper's lease to run out.
+for attempt in {1..30}; do
     if ! pgrep -x 'Dream Of Spring' >/dev/null; then exit 0; fi
     sleep 1
 done

@@ -58,7 +58,7 @@ private struct BatteryWarningView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Sleeping in \(state.seconds) seconds", systemImage: "battery.25percent")
+            Label("Sleeping in \(state.seconds) \(state.seconds == 1 ? "second" : "seconds")", systemImage: "battery.25percent")
                 .font(.title3.bold()).monospacedDigit()
                 .accessibilityIdentifier("batterySleepCountdown")
             Text("Battery is at \(state.percentage)%. Dream Of Spring will sleep your Mac to preserve your remaining charge.")

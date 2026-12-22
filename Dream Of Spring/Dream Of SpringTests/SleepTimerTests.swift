@@ -99,6 +99,19 @@ struct SleepTimerControllerTests {
         #expect(!controller.isChanging)
     }
 
+    /// Regression: a late confirmation left the warning in the menu for good.
+    @Test func failureClearsOnceTheRequestedTimerIsSet() {
+        var stored = SleepTimerSettings(timers: [.ac: .init(systemMinutes: 15, displayMinutes: 5)])
+        let controller = SleepTimerController(disabled: true, readSettings: { stored },
+            transport: { _, _, reply in reply(false, "The helper didn’t respond.") })
+        controller.set(minutes: 10, for: .ac)
+        controller.refresh()
+        #expect(controller.failure != nil)
+        stored.timers[.ac]?.systemMinutes = 10
+        controller.refresh()
+        #expect(controller.failure == nil)
+    }
+
     @Test func lateTimerReplyCannotCompleteANewerRequest() async throws {
         var replies: [SleepTimerController.Reply] = []
         var completions = 0
@@ -130,9 +143,7 @@ struct SleepTimerControllerTests {
     }
 
     @Test func menuChoiceChangesTimerAndReEvaluates() throws {
-        let suite = "SleepTimerMenu." + UUID().uuidString
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = MemoryDefaults()
         var stored = SleepTimerSettings(timers: [
             .battery: .init(systemMinutes: 7, displayMinutes: 5),
             .ac: .init(systemMinutes: 10, displayMinutes: 5)])

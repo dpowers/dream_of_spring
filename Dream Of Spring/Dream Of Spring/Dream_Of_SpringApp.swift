@@ -29,7 +29,8 @@ final class SleepApplicationDelegate: NSObject, NSApplicationDelegate {
 
     private func start(_ controller: ClosedLidController) {
         let enforcer = SleepEnforcer(closedLidController: controller, startAutomatically: !EnforcementRuntime.isDisabled,
-                                     requestSleep: { SleepActuator.sleepNow() })
+                                     requestSleep: { SleepActuator.sleepNow() },
+                                     restartIdleTimer: { SleepActuator.restartIdleSleepTimer() })
         self.enforcer = enforcer
         let content = MenuContent(enforcer: enforcer, launchAtLogin: LaunchAtLogin())
         menuContent = content
@@ -43,24 +44,26 @@ final class SleepApplicationDelegate: NSObject, NSApplicationDelegate {
     /// Observe only the icon here. Updating the status button never rebuilds
     /// the menu that AppKit is currently tracking.
     private func updateIcon() {
-        let name = withObservationTracking {
-            iconName
+        let (name, state) = withObservationTracking {
+            icon
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.updateIcon() }
         }
         let image = NSImage(systemSymbolName: name, accessibilityDescription: "Dream Of Spring")
         image?.isTemplate = true
         statusItem?.button?.image = image
+        // The label stays the same, so the icon's meaning needs its own text.
+        statusItem?.button?.setAccessibilityValue(state)
     }
 
-    private var iconName: String {
-        guard let enforcer else { return "moon.zzz" }
-        if enforcer.closedLidNeedsAttention { return "exclamationmark.triangle.fill" }
-        if enforcer.batteryIdleLimitSeconds != nil { return "moon.zzz.fill" }
-        if enforcer.closedLidController.isActive { return "laptopcomputer" }
-        if enforcer.isPaused { return "moon" }
-        if enforcer.nonAlwaysAllowedBlockers.isEmpty { return "moon.zzz" }
-        return "moon.zzz.fill"
+    private var icon: (name: String, state: String) {
+        guard let enforcer else { return ("moon.zzz", "") }
+        if enforcer.closedLidNeedsAttention { return ("exclamationmark.triangle.fill", "Warning: closed-lid protection is off") }
+        if enforcer.batteryIdleLimitSeconds != nil { return ("moon.zzz.fill", "Battery limit applies") }
+        if enforcer.closedLidController.isActive { return ("laptopcomputer", "Closed-lid protection active") }
+        if enforcer.isPaused { return ("moon", "Forced sleep paused") }
+        if enforcer.nonAlwaysAllowedBlockers.isEmpty { return ("moon.zzz", "") }
+        return ("moon.zzz.fill", "Apps are asking to keep the Mac awake")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

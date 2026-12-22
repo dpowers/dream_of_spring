@@ -82,7 +82,8 @@ struct ClosedLidSetupTests {
         #expect(calls == ["unregister", "register"], "Must respect pending approval")
     }
 
-    @Test func repairRetriesTransientRegistrationFailureOnce() async {
+    @Test(arguments: [SMAppService.Status.notRegistered, .notFound])
+    func repairRetriesTransientRegistrationFailureOnce(removedStatus: SMAppService.Status) async {
         var status = SMAppService.Status.enabled
         var attempts = 0
         let controller = ClosedLidController(disabled: false, readServiceStatus: { status },
@@ -90,7 +91,7 @@ struct ClosedLidSetupTests {
                 attempts += 1
                 if attempts == 1 { throw NSError(domain: SMAppServiceErrorDomain, code: 1) }
                 status = .enabled
-            }, unregisterService: { status = .notRegistered })
+            }, unregisterService: { status = removedStatus })
         await controller.repairRegistration(atStartup: true)
         #expect(attempts == 2)
         #expect(controller.canUseHelper)
@@ -177,6 +178,25 @@ struct ClosedLidSetupTests {
         #expect(!controller.isActive)
         controller.update(seconds: 0, protectBattery: true, reserve: 20)
         #expect(reads == 1)
+    }
+
+    /// Regression: an unanswered renewal can still have taken effect. Waiting
+    /// out the lease isn't proof, because a stuck helper never restores sleep.
+    @Test func unansweredRenewalNeedsConfirmationHoweverLongAgo() async throws {
+        let clock = Clock()
+        var requests: [Double] = []
+        let controller = ClosedLidController(disabled: false, transport: { seconds, _, _, _, _ in requests.append(seconds) },
+            requestTimeout: .milliseconds(1), uptime: { clock.now }, normalSleepRestored: { false })
+        controller.update(seconds: 10, protectBattery: true, reserve: 20)
+        for _ in 0..<200 where !controller.hasFailure { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(controller.hasFailure)
+        #expect(!controller.hasOutstandingLease)
+        clock.now = 60
+        var result: Bool?
+        controller.releaseForSleep { success, _ in result = success }
+        #expect(requests == [10, 0])
+        for _ in 0..<200 where result == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(result == false)
     }
 
     @Test func failedRestorationStillNeedsAcknowledgmentAfterLeaseExpires() {

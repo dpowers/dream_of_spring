@@ -9,26 +9,24 @@ import CoreGraphics
 
 /// Also compiled into the helper so a stalled GUI cannot bypass battery protection.
 nonisolated enum PowerSafetyReadings {
-    /// An absent flag means the default only on a complete settings read.
-    static func sleepDisabled(in output: String) -> Bool? {
-        var foundTimer = false
-        for line in output.split(whereSeparator: \.isNewline) {
-            let parts = line.split(whereSeparator: \.isWhitespace)
-            if parts.first == "SleepDisabled" {
-                guard parts.count == 2, let value = Int(parts[1]), value == 0 || value == 1 else { return nil }
-                return value == 1
-            }
-            if parts.count >= 2, parts.first == "sleep", UInt32(parts[1]) != nil { foundTimer = true }
-        }
-        return foundTimer && output.contains("System-wide power settings:") ? false : nil
-    }
+    /// The flag the kernel is using. `pmset -g` shows the saved preference
+    /// instead, and starting a process can time out on a busy Mac. The kernel
+    /// has no property until the flag is first set.
+    static func sleepDisabled() -> Bool? { rootDomainFlag("SleepDisabled", defaultValue: false) }
 
-    static func lidIsClosed() -> Bool? {
+    static func lidIsClosed() -> Bool? { rootDomainFlag("AppleClamshellState") }
+
+    /// Whether macOS would sleep on a lid close, ignoring `SleepDisabled`. The
+    /// kernel updates this when the lid moves or the power source changes, but
+    /// not reliably when a display is connected or disconnected.
+    static func closingLidCausesSleep() -> Bool? { rootDomainFlag("AppleClamshellCausesSleep") }
+
+    private static func rootDomainFlag(_ key: String, defaultValue: Bool? = nil) -> Bool? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        return IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString,
-            kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
+        guard let value = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0) else { return defaultValue }
+        return value.takeRetainedValue() as? Bool
     }
 
     static func humanActivity() -> (count: UInt64, idle: TimeInterval) {

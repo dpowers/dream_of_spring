@@ -76,19 +76,20 @@ nonisolated struct BatteryProtection {
     private var deadline: TimeInterval?
     private var deadlineReason: BatteryPlan.Reason = .reserve
     private var previousReserve: Double?
-    private var wakeFloor: TimeInterval?
+    private var graceEndsAt: TimeInterval?
+    private var wasOnExternalPower = false
     private(set) var plan: BatteryPlan?
     var drainPerHour: Double? { estimator.percentagePointsPerHour }
 
     mutating func resetDrainEstimate() { estimator.reset() }
 
-    /// Seconds a person gets to touch a key after a full wake.
-    static let wakeGraceSeconds: TimeInterval = 60
+    /// Seconds a person gets to touch a key after a full wake or unplugging.
+    static let graceSeconds: TimeInterval = 60
 
     /// A full wake does not renew the allowance, but an allowance that ran
     /// out while asleep must not put the Mac back to sleep before a person
     /// opening the lid can touch a key. Floor the deadline instead.
-    mutating func noteWake(now: TimeInterval) { wakeFloor = now + Self.wakeGraceSeconds }
+    mutating func noteWake(now: TimeInterval) { graceEndsAt = now + Self.graceSeconds }
 
     mutating func update(battery: BatteryState?, idle: TimeInterval, inputCount: UInt64?,
                          now: TimeInterval, enabled: Bool, reserve: Double) {
@@ -96,6 +97,12 @@ nonisolated struct BatteryProtection {
         estimator.sample(battery, now: now)
         if attention.interacted || previousReserve != reserve { deadline = nil }
         previousReserve = reserve
+        if let battery {
+            // Unplugging takes a person, and time spent idle on external power
+            // used none of the battery. Show the warning before sleeping.
+            if battery.isOnBatteryPower && wasOnExternalPower { graceEndsAt = now + Self.graceSeconds }
+            wasOnExternalPower = !battery.isOnBatteryPower
+        }
         guard enabled else {
             deadline = nil
             plan = nil
@@ -126,9 +133,9 @@ nonisolated struct BatteryProtection {
             deadline = candidate
             deadlineReason = reason
         }
-        if let floor = wakeFloor, floor <= now { wakeFloor = nil }
+        if let end = graceEndsAt, end <= now { graceEndsAt = nil }
         plan = BatteryPlan(idleSeconds: attention.idle,
-                           idleLimitSeconds: max(0, max(deadline!, wakeFloor ?? deadline!) - lastInput),
+                           idleLimitSeconds: max(0, max(deadline!, graceEndsAt ?? deadline!) - lastInput),
                            reason: deadlineReason)
     }
 }

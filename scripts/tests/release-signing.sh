@@ -3,6 +3,9 @@
 # Build and signing commands are mocked; no keychain or network access.
 set -euo pipefail
 
+# Under macOS's bash 3.2, `set -e` ignores a failing [[ ]], so check each one.
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d -t dos-release-signing)"
 trap 'rm -rf "$WORK"' EXIT
@@ -41,7 +44,7 @@ case "$1" in
         echo 'Authority=Developer ID Application: Test (TESTTEAM42)' >&2
         ;;
     -d)
-        [[ "$2" == --extract-certificates=* ]]
+        [[ "$2" == --extract-certificates=* ]] || { echo "FAIL: unexpected codesign arguments $*" >&2; exit 1; }
         printf 'exported certificate' > "${2#--extract-certificates=}0"
         ;;
     --force)
@@ -66,8 +69,11 @@ case "$1" in
         ;;
     --verify)
         if [[ "${@: -1}" == */DreamOfSpringLidHelper ]]; then
-            [[ "$*" == *'identifier "art.gardenplanner.Dream-Of-Spring.LidHelper"'* ]]
-            [[ "$*" == *'certificate leaf[subject.OU] = "TESTTEAM42"'* ]]
+            [[ "$*" == *'identifier "art.gardenplanner.Dream-Of-Spring.LidHelper"'* &&
+               "$*" == *'certificate leaf[subject.OU] = "TESTTEAM42"'* ]] || {
+                echo 'FAIL: verification must require the helper identifier and team' >&2
+                exit 1
+            }
             if [[ "$FAIL_VERIFY" == yes ]]; then exit 73; fi
             echo verified-helper >> "$SIGNING_LOG"
         fi
@@ -95,10 +101,11 @@ echo 'PASS: verification failure leaves the running app alone'
 
 : > "$SIGNING_LOG"
 FAIL_VERIFY=no "$WORK/scripts/release.sh"
-[[ -x "$APP/Contents/MacOS/Dream Of Spring" && -x "$APP/Contents/MacOS/DreamOfSpringLidHelper" ]]
-[[ "$(tail -2 "$SIGNING_LOG")" == $'verified-helper\nquit' ]]
+[[ -x "$APP/Contents/MacOS/Dream Of Spring" && -x "$APP/Contents/MacOS/DreamOfSpringLidHelper" ]] ||
+    fail 'the release must install both executables'
+[[ "$(tail -2 "$SIGNING_LOG")" == $'verified-helper\nquit' ]] || fail 'the helper must be verified before quitting the app'
 echo 'PASS: the verified release installs directly into the chosen directory'
-[[ "$(grep -c '^signed:' "$WORK/signing.log")" == 2 ]]
+[[ "$(grep -c '^signed:' "$WORK/signing.log")" == 2 ]] || fail 'exactly the helper and the app must be signed'
 grep -q '/DreamOfSpringLidHelper$' "$WORK/signing.log"
 grep -q '/Dream Of Spring.app$' "$WORK/signing.log"
 echo 'PASS: helper and app use the exported certificate fingerprint despite duplicate names'

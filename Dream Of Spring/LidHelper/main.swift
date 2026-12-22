@@ -24,8 +24,15 @@ private func pmset(_ arguments: [String]) -> String? {
     }
 }
 
-private func readDisabled() -> Bool? {
-    pmset(["-g"]).flatMap(PowerSafetyReadings.sleepDisabled(in:))
+/// pmset saves a preference, which powerd applies to the kernel shortly after.
+/// Wait for that, because only the kernel's flag decides whether the Mac sleeps.
+private func writeDisabled(_ disabled: Bool) -> Bool {
+    guard pmset(["-a", "disablesleep", disabled ? "1" : "0"]) != nil else { return false }
+    let deadline = ProcessInfo.processInfo.systemUptime + 1
+    while PowerSafetyReadings.sleepDisabled() != disabled, ProcessInfo.processInfo.systemUptime < deadline {
+        usleep(10_000)
+    }
+    return true
 }
 
 private func journal(_ owned: Bool) -> Bool {
@@ -73,17 +80,18 @@ private struct ClientID: Equatable {
 
 private final class Guardian {
     let lease = ClosedLidLease(recovering: FileManager.default.fileExists(atPath: journalURL.path),
-        readDisabled: readDisabled, writeDisabled: { pmset(["-a", "disablesleep", $0 ? "1" : "0"]) != nil },
-        journal: journal)
+        readDisabled: PowerSafetyReadings.sleepDisabled, writeDisabled: writeDisabled, journal: journal)
     var owner: ClientID?
     private(set) var isStopping = false
     var allowOnBattery = false
     var protectBattery = true
     var reserve = 20.0
     var protection = BatteryProtection()
-    var batteryPowerAtRenewal: Bool?
+    var lastExternalPowerAt: TimeInterval?
     let path: String?
     var updates: HelperUpdateMonitor?
+    /// At one attempt a second, about half a minute of failed restorations.
+    private static let maximumFailedRestorations = 30
 
     init() {
         path = executablePath()
@@ -101,9 +109,14 @@ private final class Guardian {
             now: now, enabled: protectBattery, reserve: reserve)
         guard let battery else { return "Keep Awake needs a battery reading." }
         guard PowerSafetyReadings.lidIsClosed() != nil else { return "Keep Awake can’t detect the lid position." }
-        guard battery.isOnBatteryPower == batteryPowerAtRenewal else { return "Power source changed. Keep Awake will check again." }
         guard ProcessInfo.processInfo.thermalState != .critical else { return "Keep Awake stopped. Let your Mac cool down." }
-        guard !battery.isOnBatteryPower || allowOnBattery else { return "Connect power to use Keep Awake with this app." }
+        // Don't release just because the power source changed. macOS checks a
+        // closed lid when a charger is connected, and any gap until the next
+        // renewal would put a protected Mac to sleep.
+        if !battery.isOnBatteryPower { lastExternalPowerAt = now }
+        let lostPowerJustNow = lastExternalPowerAt.map { now - $0 < ClosedLidService.helperPowerLossGraceSeconds } ?? false
+        guard allowOnBattery || lostPowerJustNow else { return "Connect power to use Keep Awake with this app." }
+        guard !battery.isTooLowForKeepAwake else { return "The battery is too low for Keep Awake. Connect power." }
         guard protection.plan?.remainingSeconds != 0 else { return "Battery protection stopped Keep Awake." }
         return nil
     }
@@ -127,9 +140,6 @@ private final class Guardian {
         self.allowOnBattery = allowOnBattery
         self.protectBattery = protectBattery
         self.reserve = reserve.isFinite ? min(30, max(15, reserve)) : 20
-        // A renewal can beat the watchdog after unplugging. Keep the
-        // original source until we have checked for a transition.
-        if owner == nil { batteryPowerAtRenewal = PowerSafetyReadings.batteryState()?.isOnBatteryPower }
         if let issue = protectionIssue() {
             reply(false, release() ? issue : lease.error)
             return
@@ -168,8 +178,18 @@ private final class Guardian {
         if !lease.expire(now: now, permitted: permitted) {
             owner = nil
             logger.error("Sleep recovery failed: \(self.lease.error, privacy: .public)")
+            restartIfRestorationKeepsFailing()
         }
         if !lease.ownsOverride { owner = nil }
+    }
+
+    /// The cause may be this process rather than macOS, such as running out of
+    /// file descriptors. The journal remains, so KeepAlive starts a new helper
+    /// that restores sleep before doing anything else.
+    private func restartIfRestorationKeepsFailing() {
+        guard lease.failedRestorations >= Self.maximumFailedRestorations else { return }
+        logger.fault("Restarting the helper after \(self.lease.failedRestorations, privacy: .public) failed attempts to restore sleep")
+        exit(EXIT_FAILURE)
     }
 
     /// Installing a new app replaces this file, but launchd keeps the old

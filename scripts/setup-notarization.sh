@@ -27,8 +27,8 @@ if ! grep -q "Developer ID Application" <<< "$IDENTITIES"; then
     echo
 fi
 
-read -p "Apple ID email: " APPLE_ID
-read -s -p "App-specific password: " APP_PASSWORD
+read -r -p "Apple ID email: " APPLE_ID
+read -r -s -p "App-specific password: " APP_PASSWORD
 echo
 echo
 

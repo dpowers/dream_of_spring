@@ -49,4 +49,9 @@ echo
 echo "Installed."
 echo "  Launch with: open '$DEST'"
 echo "  Logs:        log stream --predicate 'subsystem == \"art.gardenplanner.dream-of-spring\"' --info"
-echo "  Uninstall:   $(cd "$(dirname "$0")" && pwd)/uninstall.sh"
+UNINSTALL="$(cd "$(dirname "$0")" && pwd)/uninstall.sh"
+if [[ "$INSTALL_DIR" == /Applications ]]; then
+    printf '  Uninstall:   %q\n' "$UNINSTALL"
+else
+    printf '  Uninstall:   INSTALL_DIR=%q %q\n' "$INSTALL_DIR" "$UNINSTALL"
+fi

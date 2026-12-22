@@ -5,14 +5,9 @@ import Foundation
 @Suite("Whitelist")
 @MainActor
 struct WhitelistTests {
-    /// Each test gets its own in-process suite so they don't see each other's
-    /// state and don't write into the real app's defaults.
-    private func freshDefaults(_ label: String = #function) -> UserDefaults {
-        let name = "WhitelistTests.\(label).\(UUID().uuidString)"
-        let d = UserDefaults(suiteName: name)!
-        d.removePersistentDomain(forName: name)
-        return d
-    }
+    /// Each test gets its own store so they don't see each other's state and
+    /// don't write into the real app's defaults.
+    private func freshDefaults() -> UserDefaults { MemoryDefaults() }
 
     @Test func effectiveThresholdForUnknownIDReturnsConfiguredTimeout() {
         let defaults = freshDefaults()

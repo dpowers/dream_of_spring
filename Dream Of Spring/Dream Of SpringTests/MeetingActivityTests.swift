@@ -22,8 +22,16 @@ struct MeetingActivityTests {
     @Test func assertionNamedForACallProtectsWithoutCapture() {
         #expect(MeetingActivity.state(assertionReasons: ["Zoom Meeting in progress"]) == .active)
     }
+    /// The name Zoom really uses, from the power log during a meeting.
+    @Test func zoomPlaceholderNameCountsOnlyForZoom() {
+        let zoom = MeetingActivity.reason("Describe Activity Type", processName: "zoom.us")
+        let other = MeetingActivity.reason("Describe Activity Type", processName: "Example")
+        #expect(MeetingActivity.state(assertionReasons: [zoom]) == .active)
+        #expect(MeetingActivity.state(assertionReasons: [other]) == .inactive)
+        #expect(MeetingActivity.reason("Playback", processName: "zoom.us") == "Playback")
+    }
     @Test(arguments: ["WebRTC has active PeerConnections", "Screen Sharing", "Active call", "AVConference",
-                      "Peer Connection", "2 active calls", "Currently in a call."])
+                      "Peer Connection", "2 active calls", "Microsoft Teams Call in progress", "Currently in a call."])
     func daemonAndBrowserReasonsProtectWithoutGUIApp(reason: String) {
         #expect(MeetingActivity.state(assertionReasons: [reason]) == .active)
     }
@@ -38,8 +46,9 @@ struct MeetingActivityTests {
             settings: PowerSettings(timeoutSeconds: 60, source: "AC Power"),
             blockers: [Blocker(pid: 1, identifier: .bundleID("browser"), displayName: "Browser", reason: "Playback")],
             meetingActivity: .active))
-        let wl = Whitelist(defaults: UserDefaults(suiteName: "MeetingTests." + UUID().uuidString)!)
-        let enforcer = SleepEnforcer(whitelist: wl, startAutomatically: false, uptime: { sensors.uptime },
+        let wl = Whitelist(defaults: MemoryDefaults())
+        let enforcer = SleepEnforcer(whitelist: wl, batteryPreferences: .isolated(),
+            closedLidPreferences: .isolated(), startAutomatically: false, uptime: { sensors.uptime },
             readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return true })
         enforcer.tick()
         sensors.uptime = 3600; enforcer.tick()

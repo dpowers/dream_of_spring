@@ -17,11 +17,10 @@ struct SleepCooldownTests {
     @Test(arguments: [-3600.0, 3600.0], [false, true])
     func wallClockChangesDoNotChangeRetryDeadline(clockChange: TimeInterval, succeeds: Bool) {
         let clock = Clock()
-        let suite = "SleepCooldownTests." + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let enforcer = SleepEnforcer(
-            whitelist: Whitelist(defaults: defaults), startAutomatically: false,
+            whitelist: Whitelist(defaults: defaults), batteryPreferences: .isolated(),
+            closedLidPreferences: .isolated(), startAutomatically: false,
             uptime: { clock.uptime }, wallClock: { clock.date },
             readInputs: {
                 EnforcerReadings(idleSeconds: 900,

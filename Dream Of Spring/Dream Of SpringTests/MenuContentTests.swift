@@ -11,7 +11,6 @@ import Testing
 @MainActor
 struct MenuContentTests {
     @MainActor private final class Fixture {
-        let suite = "MenuContentTests." + UUID().uuidString
         let sensors = TestSensors(EnforcerReadings(idleSeconds: 0,
             settings: PowerSettings(timeoutSeconds: 0, source: "AC Power"), blockers: []))
         let enforcer: SleepEnforcer
@@ -19,7 +18,7 @@ struct MenuContentTests {
 
         init(controller: ClosedLidController? = nil, timers: SleepTimerController? = nil,
              login: LaunchAtLogin? = nil, sleepSucceeds: @escaping () -> Bool = { true }) {
-            let defaults = UserDefaults(suiteName: suite)!
+            let defaults = MemoryDefaults()
             let sensors = sensors
             enforcer = SleepEnforcer(whitelist: Whitelist(defaults: defaults),
                 batteryPreferences: BatteryPreferences(defaults: defaults),
@@ -32,7 +31,6 @@ struct MenuContentTests {
         }
 
         func open() { content.menuWillOpen(content.menu) }
-        func cleanUp() { UserDefaults.standard.removePersistentDomain(forName: suite) }
     }
 
     @discardableResult
@@ -67,7 +65,6 @@ struct MenuContentTests {
         }, requestTimeout: .zero, readServiceStatus: { .enabled },
             unregisterService: { Issue.record("Retry must not reset registration") })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         try await startAndWaitForTimeout(fixture)
         let menu = fixture.content.menu
         let warning = try requireWarning(in: menu, containing: "Keep Awake timed out")
@@ -103,7 +100,6 @@ struct MenuContentTests {
             registerService: { status = .enabled; repaired = true },
             unregisterService: { status = .notRegistered })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         try await startAndWaitForTimeout(fixture)
         fixture.enforcer.tick() // Automatic retry in flight when repair is selected.
         try #require(replies.count == 2)
@@ -128,7 +124,6 @@ struct MenuContentTests {
             unregisterService: { removals += 1; status = .notRegistered },
             openSettings: { opens += 1 })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         try await startAndWaitForTimeout(fixture)
         #expect(opens == 0 && removals == 0)
         await fixture.enforcer.repairKeepAwake()
@@ -147,7 +142,6 @@ struct MenuContentTests {
         }, requestTimeout: .zero, readServiceStatus: { .enabled },
             unregisterService: { Issue.record("Cancelled protection must not trigger repair") })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         try await startAndWaitForTimeout(fixture)
         let menu = fixture.content.menu
         let retry = try #require(menu.items.firstIndex { $0.title == "Retry Keep Awake" })
@@ -164,7 +158,6 @@ struct MenuContentTests {
             reply(false, "Sleep is already disabled. Check other keep-awake apps.")
         })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         fixture.sensors.inputs.lidState = .open
         fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
         fixture.enforcer.keepAwake(minutes: 1)
@@ -180,7 +173,6 @@ struct MenuContentTests {
             reply(seconds > 0, "Keep Awake timed out. Couldn’t confirm that normal sleep was restored.")
         })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         fixture.sensors.inputs.lidState = .open
         fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
         fixture.enforcer.keepAwake(minutes: 1)
@@ -196,7 +188,6 @@ struct MenuContentTests {
             register: { throw NSError(domain: "MenuContentTests", code: 1) })
         login.toggle()
         let fixture = Fixture(login: login)
-        defer { fixture.cleanUp() }
         let menu = fixture.content.menu
         fixture.sensors.inputs.settings = nil
         fixture.enforcer.tick()
@@ -233,7 +224,6 @@ struct MenuContentTests {
             register: { Issue.record("Should not register an item the user wanted off") },
             unregister: { Issue.record("Should not unregister an item the user wanted on") })
         let fixture = Fixture(login: login)
-        defer { fixture.cleanUp() }
         fixture.open()
         let menu = fixture.content.menu
         let index = try #require(menu.items.firstIndex { $0.title == "Launch at Login" })
@@ -261,7 +251,6 @@ struct MenuContentTests {
             unregister: { Issue.record("Approval action should never disable Launch at Login") },
             openSettings: { services.opens += 1 })
         let fixture = Fixture(controller: helper, timers: timers, login: login)
-        defer { fixture.cleanUp() }
         let menu = fixture.content.menu
         let settings = "Closed-lid protection is off — Open Settings…"
         let keepAwake = "Keep Awake with Lid Closed"
@@ -317,7 +306,6 @@ struct MenuContentTests {
         let helper = ClosedLidController(disabled: false, readServiceStatus: { service.status },
             openSettings: { service.opens += 1 })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         let app = AppIdentifier.bundleID("backup")
         fixture.enforcer.closedLidPreferences.set(ClosedLidPermission(onlyOnExternalPower: false), for: app)
         fixture.sensors.inputs.battery = BatteryState(percentage: 90, isOnBatteryPower: true)
@@ -357,7 +345,6 @@ struct MenuContentTests {
                 service.status = .requiresApproval
             }, openSettings: { service.opens += 1 })
         let fixture = Fixture(controller: helper)
-        defer { fixture.cleanUp() }
         fixture.open()
         #expect(service.registrations == 0)
         fixture.content.menu.performActionForItem(at: 0)
@@ -370,14 +357,13 @@ struct MenuContentTests {
 
     @Test func failedReadDoesNotClaimNothingBlocksSleep() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         fixture.sensors.inputs.assertionsAvailable = false
         fixture.sensors.inputs.meetingActivity = .unknown
         fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
         fixture.enforcer.tick()
         fixture.open()
         let menu = fixture.content.menu
-        #expect(menu.item(withTitle: "Nothing is blocking sleep") == nil)
+        #expect(menu.item(withTitle: "No apps are asking to keep the Mac awake") == nil)
         try requireWarning(in: menu, containing: "Couldn’t check which apps")
         try requireWarning(in: menu, containing: "Can’t check for calls")
         #expect(fixture.enforcer.diagnostics.contains("Blockers:\nunavailable"))
@@ -387,14 +373,13 @@ struct MenuContentTests {
         fixture.sensors.inputs.idleSeconds = nil
         fixture.enforcer.tick()
         fixture.open()
-        #expect(menu.item(withTitle: "Nothing is blocking sleep") != nil)
+        #expect(menu.item(withTitle: "No apps are asking to keep the Mac awake") != nil)
         try requireWarning(in: menu, containing: "Can’t measure idle time")
         #expect(fixture.enforcer.diagnostics.contains("Idle: unavailable"))
     }
 
     @Test func missingBatteryReadingWarnsOnlyWhenBatteryProtectionApplies() {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         let menu = fixture.content.menu
         func showsWarning() -> Bool {
             fixture.enforcer.tick()
@@ -414,7 +399,6 @@ struct MenuContentTests {
     @Test func failedSleepNowSurvivesIdlePollAndClearsOnSuccess() throws {
         var succeeds = false
         let fixture = Fixture(sleepSucceeds: { succeeds })
-        defer { fixture.cleanUp() }
         fixture.enforcer.sleepNow()
         fixture.enforcer.tick()
         fixture.open()
@@ -430,7 +414,6 @@ struct MenuContentTests {
         let timers = SleepTimerController(disabled: true, readSettings: { nil },
             transport: { _, _, reply in reply(false, "Couldn’t verify the new timer") })
         let fixture = Fixture(timers: timers)
-        defer { fixture.cleanUp() }
         timers.set(minutes: 5, for: .ac)
         fixture.open()
         let menu = fixture.content.menu
@@ -446,7 +429,6 @@ struct MenuContentTests {
             replies.append(reply)
         })
         let fixture = Fixture(controller: controller)
-        defer { fixture.cleanUp() }
         fixture.sensors.inputs.lidState = .open
         fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
         fixture.open()
@@ -461,7 +443,7 @@ struct MenuContentTests {
         fixture.sensors.uptime = 1
         fixture.open()
         #expect(menu.item(withTitle: "Keeping awake with lid closed · 14 min 59 s left") != nil)
-        #expect(menu.item(withTitle: "Nothing is blocking sleep") == nil)
+        #expect(menu.item(withTitle: "No apps are asking to keep the Mac awake") == nil)
         let cancel = try #require(menu.items.firstIndex { $0.title == "Cancel Keep Awake" })
         menu.performActionForItem(at: cancel)
         try #require(replies.count == 1)
@@ -472,7 +454,6 @@ struct MenuContentTests {
 
     @Test func pollingPreservesOpenSubtreeAndReopeningRefreshesSnapshot() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         fixture.open()
         let menu = fixture.content.menu
         let battery = try #require(menu.item(withTitle: "Battery Protection")?.submenu)
@@ -495,10 +476,10 @@ struct MenuContentTests {
         #expect(battery.item(withTitle: "Reserve target")?.submenu === reserve)
         #expect(reserve.item(withTitle: "25%") === choice)
         #expect(choice.state == .off)
-        #expect(menu.item(withTitle: "Nothing is blocking sleep") != nil)
+        #expect(menu.item(withTitle: "No apps are asking to keep the Mac awake") != nil)
 
         fixture.open()
-        #expect(menu.item(withTitle: "Nothing is blocking sleep") == nil)
+        #expect(menu.item(withTitle: "No apps are asking to keep the Mac awake") == nil)
         let refreshed = try #require(menu.item(withTitle: "Battery Protection")?.submenu)
         #expect(refreshed.item(withTitle: "Reserve target")?.submenu?.item(withTitle: "25%")?.state == .on)
         #expect(fixture.sensors.sleepCalls == 0)
@@ -506,7 +487,6 @@ struct MenuContentTests {
 
     @Test func reserveSelectionAndToggleUpdatePreferences() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         fixture.open()
         let battery = try #require(fixture.content.menu.item(withTitle: "Battery Protection")?.submenu)
         let reserve = try #require(battery.item(withTitle: "Reserve target")?.submenu)
@@ -523,7 +503,6 @@ struct MenuContentTests {
 
     @Test func standaloneProgramsOfferOnlyApplicablePermissions() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         let program = AppIdentifier.executablePath("/opt/bin/backup")
         fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: program)
         fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: program, displayName: "Backup",
@@ -544,7 +523,6 @@ struct MenuContentTests {
 
     @Test func legacyNameOnlyPoliciesCanBeRemoved() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         let name = AppIdentifier.processName("Old app")
         fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: name)
         fixture.enforcer.closedLidPreferences.set(ClosedLidPermission(), for: name)
@@ -558,7 +536,6 @@ struct MenuContentTests {
 
     @Test func nestedPolicyActionsPreserveAliasHandling() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         let app = AppIdentifier.bundleID("example.app")
         let helper = AppIdentifier.bundleID("example.helper")
         fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: helper)
@@ -578,7 +555,6 @@ struct MenuContentTests {
 
     @Test func blockersAreGroupedByWhetherTheyKeepTheMacAwake() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
         fixture.sensors.inputs.idleSeconds = 315
         fixture.enforcer.whitelist.setPolicy(.allowUpTo(seconds: 900), for: .bundleID("video"))
@@ -600,7 +576,6 @@ struct MenuContentTests {
     /// the group header must say why, or the allow list looks broken.
     @Test func exhaustedBatteryAllowanceLabelsOverriddenApps() throws {
         let fixture = Fixture()
-        defer { fixture.cleanUp() }
         fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: .bundleID("backup"))
         fixture.sensors.inputs.blockers = [
             Blocker(pid: 1, identifier: .bundleID("backup"), displayName: "Backup", reason: "NoSleep")
@@ -619,5 +594,276 @@ struct MenuContentTests {
         let header = try #require(titles.firstIndex(of: "Overridden by the battery limit:"))
         #expect(titles[header + 1] == "Backup — NoSleep")
         #expect(!titles.contains("Would block sleep without Dream Of Spring:"))
+    }
+
+    enum Hold: CaseIterable { case paused, never, unreadableTimer, unreadableIdleTime, call, unknownMicrophone }
+
+    /// Regression: policy time limits and "Would block sleep without Dream Of
+    /// Spring" were shown even while nothing could force the Mac to sleep.
+    @Test(arguments: Hold.allCases)
+    func appsAreOnlyAskingWhileForcedSleepIsOnHold(_ hold: Hold) throws {
+        let fixture = Fixture()
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.enforcer.whitelist.setPolicy(.allowUpTo(seconds: 900), for: .bundleID("video"))
+        fixture.sensors.inputs.blockers = [
+            Blocker(pid: 1, identifier: .bundleID("video"), displayName: "Video", reason: "Playback"),
+            Blocker(pid: 2, identifier: .bundleID("other"), displayName: "Other", reason: "Sync")
+        ]
+        switch hold {
+        case .paused: fixture.enforcer.pause(for: nil)
+        case .never: fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 0, source: "AC Power")
+        case .unreadableTimer: fixture.sensors.inputs.settings = nil
+        case .unreadableIdleTime: fixture.sensors.inputs.idleSeconds = nil
+        case .call: fixture.sensors.inputs.meetingActivity = .active
+        case .unknownMicrophone: fixture.sensors.inputs.microphoneActivity = .unknown
+        }
+        fixture.enforcer.tick()
+        fixture.open()
+        let titles = fixture.content.menu.items.map(\.title)
+        let header = try #require(titles.firstIndex(of: "Asking to keep the Mac awake:"))
+        #expect(titles[header + 1] == "Video — Playback")
+        #expect(titles[header + 2] == "Other — Sync")
+        #expect(!titles.contains("Keeping the Mac awake:"))
+        #expect(!titles.contains("Would block sleep without Dream Of Spring:"))
+    }
+
+    @Test func protectedAppIsListedApartFromAppsThatAreOnlyAsking() throws {
+        let helper = ClosedLidController(disabled: false, transport: { _, _, _, _, reply in reply(true, "") })
+        let fixture = Fixture(controller: helper)
+        let app = AppIdentifier.bundleID("backup")
+        fixture.enforcer.closedLidPreferences.set(ClosedLidPermission(), for: app)
+        fixture.sensors.inputs.lidState = .closed
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.blockers = [
+            Blocker(pid: 1, identifier: app, displayName: "Backup", reason: "Working"),
+            Blocker(pid: 2, identifier: .bundleID("other"), displayName: "Other", reason: "Sync")
+        ]
+        fixture.enforcer.tick()
+        fixture.open()
+        let titles = fixture.content.menu.items.map(\.title)
+        let awake = try #require(titles.firstIndex(of: "Keeping the Mac awake:"))
+        #expect(titles[awake + 1] == "Backup — Working · closed-lid protection active, no limit")
+        #expect(titles[awake + 2] == "Asking to keep the Mac awake:")
+        #expect(titles[awake + 3] == "Other — Sync")
+    }
+
+    @Test func timerWithoutProtectionStillShowsWhenTheMacWillSleep() {
+        let fixture = Fixture()
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: .bundleID("other"), displayName: "Other", reason: "Sync")]
+        fixture.sensors.inputs.lidState = .open
+        fixture.enforcer.tick()
+        fixture.sensors.uptime = 120 // Finish the quiet wait.
+        fixture.enforcer.keepAwake(minutes: 5)
+        fixture.open()
+        let menu = fixture.content.menu
+        #expect(!menu.items.contains { $0.title.contains("would force sleep") })
+        fixture.sensors.inputs.lidState = .unavailable
+        fixture.enforcer.tick()
+        fixture.open()
+        #expect(menu.item(withTitle: "Status: would force sleep in 5 min 15 s") != nil)
+        #expect(menu.item(withTitle: "Keep-awake timer · 5 min left") != nil)
+    }
+
+    @Test func openingTheMenuReplacesAnOldSample() {
+        let fixture = Fixture()
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: .bundleID("other"), displayName: "Other", reason: "Sync")]
+        fixture.sensors.uptime = 1
+        fixture.open()
+        #expect(fixture.content.menu.item(withTitle: "No apps are asking to keep the Mac awake") != nil, "A recent sample is reused")
+        fixture.sensors.uptime = 20
+        fixture.open()
+        #expect(fixture.content.menu.item(withTitle: "No apps are asking to keep the Mac awake") == nil)
+        #expect(fixture.content.menu.item(withTitle: "Other — Sync") != nil)
+        #expect(fixture.sensors.sleepCalls == 0)
+    }
+
+    @Test func batteryCountdownIsShownAsALimit() {
+        let fixture = Fixture()
+        fixture.sensors.inputs.battery = BatteryState(percentage: 16, isOnBatteryPower: true)
+        fixture.enforcer.tick()
+        fixture.open()
+        #expect(fixture.content.menu.item(withTitle: "Status: battery limit for unattended use — sleep within 10 min") != nil)
+    }
+
+    @Test func openMenuKeepsItsItemsWhenAppKitAsksAgain() throws {
+        let fixture = Fixture()
+        let content = fixture.content
+        content.menuNeedsUpdate(content.menu)
+        let first = try #require(content.menu.items.first)
+        content.menuWillOpen(content.menu)
+        #expect(content.menu.items.first === first, "Items must not change while the menu opens")
+        content.menuNeedsUpdate(content.menu)
+        #expect(content.menu.items.first === first, "Items must not change while the menu is open")
+        content.menuDidClose(content.menu)
+        content.menuNeedsUpdate(content.menu)
+        #expect(content.menu.items.first !== first)
+    }
+
+    @Test func programsWithoutApplicablePoliciesAreListedAsText() throws {
+        let fixture = Fixture()
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: .executablePath("/usr/bin/caffeinate"),
+            displayName: "caffeinate", reason: "Display", assertionType: "PreventUserIdleDisplaySleep",
+            participatesInEnforcement: false)]
+        fixture.enforcer.tick()
+        fixture.sensors.uptime = 120
+        fixture.enforcer.tick()
+        fixture.open()
+        let row = try #require(fixture.content.menu.item(withTitle: "caffeinate — Display · not enforced, no limit"))
+        #expect(row.submenu == nil)
+        #expect(!row.isEnabled)
+        #expect(fixture.content.menu.item(withTitle: "macOS controls when your Mac sleeps") == nil)
+        #expect(fixture.content.menu.item(withTitle: "Status: won’t force sleep for these programs") != nil)
+    }
+
+    /// The time comes from the other app's request, so it needs the enforcer.
+    @Test func standaloneProgramShowsWhenAnotherAppEndsItsRequest() {
+        let fixture = Fixture()
+        let tool = Blocker(pid: 1, identifier: .executablePath("/usr/bin/tool"), displayName: "tool",
+                           reason: "Working", participatesInEnforcement: false)
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.idleSeconds = 100
+        fixture.sensors.inputs.blockers = [tool]
+        fixture.enforcer.tick()
+        #expect(fixture.enforcer.status(for: tool) == .keepingAwake(remainingSeconds: nil, reason: .notEnforced))
+        fixture.sensors.inputs.blockers.append(Blocker(pid: 2, identifier: .bundleID("app"), displayName: "App", reason: "Video"))
+        fixture.enforcer.tick()
+        let deadline = fixture.enforcer.sleepDeadlineSeconds ?? 0
+        #expect(deadline >= 300)
+        #expect(fixture.enforcer.status(for: tool) == .keepingAwake(remainingSeconds: deadline - 100, reason: .notEnforced))
+    }
+
+    /// Regression: the policy was offered but ignored for an app that asks only
+    /// with `PreventSystemSleep`, and another app's request led to forced sleep.
+    @Test func alwaysAllowAppliesToAppsThatAreNotEnforced() {
+        let fixture = Fixture()
+        let backup = Blocker(pid: 1, identifier: .bundleID("backup"), displayName: "Backup", reason: "Backing up",
+                             assertionType: "PreventSystemSleep", participatesInEnforcement: false)
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.idleSeconds = 1000
+        fixture.sensors.inputs.blockers = [backup]
+        fixture.enforcer.tick()
+        #expect(fixture.enforcer.sleepDeadlineSeconds == nil, "It is never a reason to force sleep")
+        fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: .bundleID("backup"))
+        fixture.sensors.inputs.blockers.append(Blocker(pid: 2, identifier: .bundleID("app"), displayName: "App", reason: "Video"))
+        for time in stride(from: 100.0, through: 400, by: 30) {
+            fixture.sensors.uptime = time
+            fixture.enforcer.tick()
+        }
+        #expect(fixture.sensors.sleepCalls == 0)
+        fixture.enforcer.whitelist.remove(.bundleID("backup"))
+        fixture.enforcer.tick()
+        #expect(fixture.sensors.sleepCalls == 1)
+    }
+
+    /// Older versions could save policies for standalone programs. The menu
+    /// calls them unused, so they must not stop other apps' forced sleep.
+    @Test func savedPolicyForStandaloneProgramHasNoEffect() {
+        let fixture = Fixture()
+        let tool = AppIdentifier.executablePath("/usr/bin/caffeinate")
+        fixture.enforcer.whitelist.setPolicy(.alwaysAllow, for: tool)
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.idleSeconds = 1000
+        fixture.sensors.inputs.blockers = [
+            Blocker(pid: 1, identifier: tool, displayName: "caffeinate", reason: "Working", participatesInEnforcement: false),
+            Blocker(pid: 2, identifier: .bundleID("app"), displayName: "App", reason: "Video")
+        ]
+        for time in stride(from: 100.0, through: 400, by: 30) where fixture.sensors.sleepCalls == 0 {
+            fixture.sensors.uptime = time
+            fixture.enforcer.tick()
+        }
+        #expect(fixture.sensors.sleepCalls == 1)
+    }
+
+    /// Regression: opening the menu is input, which cleared every trace of an
+    /// automatic sleep that had failed.
+    @Test func failedAutomaticSleepStaysInDiagnostics() {
+        let fixture = Fixture(sleepSucceeds: { false })
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 300, source: "AC Power")
+        fixture.sensors.inputs.blockers = [Blocker(pid: 2, identifier: .bundleID("app"), displayName: "App", reason: "Video")]
+        fixture.sensors.inputs.idleSeconds = 1000
+        for time in stride(from: 100.0, through: 400, by: 30) {
+            fixture.sensors.uptime = time
+            fixture.enforcer.tick()
+        }
+        #expect(fixture.enforcer.sleepFailure != nil)
+        fixture.sensors.inputs.idleSeconds = 0
+        fixture.sensors.uptime = 410
+        fixture.open()
+        #expect(fixture.enforcer.sleepFailure == nil)
+        #expect(fixture.enforcer.diagnostics.contains("Last sleep error: Automatic sleep failed."))
+    }
+
+    @Test func menuExplainsSleepTurnedOffElsewhereAndUnreadableApps() throws {
+        let fixture = Fixture()
+        fixture.sensors.inputs.settings = nil
+        fixture.sensors.inputs.isSleepDisabledElsewhere = true
+        fixture.sensors.inputs.assertionsAvailable = false
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.enforcer.keepAwake(minutes: 5)
+        fixture.open()
+        try requireWarning(in: fixture.content.menu, containing: "Sleep is turned off, perhaps by another keep-awake app")
+        try requireWarning(in: fixture.content.menu, containing: "Couldn’t check which apps are blocking sleep")
+    }
+
+    /// Regression: macOS was put to sleep while it prepared an update.
+    @Test func macOSUpdateIsNotInterrupted() {
+        let fixture = Fixture()
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 120, source: "AC Power")
+        fixture.sensors.inputs.idleSeconds = 1000
+        let app = Blocker(pid: 1, identifier: .bundleID("app"), displayName: "App", reason: "Video")
+        let update = Blocker(pid: 2, identifier: .bundleID("com.apple.SoftwareUpdateNotificationManager"), displayName: "Software Update",
+            reason: "com.apple.SoftwareUpdateNotificationManager.RestartCountdownOperationIdleSleep", participatesInEnforcement: false)
+        fixture.sensors.inputs.blockers = [app, update]
+        for time in stride(from: 100.0, through: 400, by: 30) {
+            fixture.sensors.uptime = time
+            fixture.enforcer.tick()
+        }
+        #expect(fixture.sensors.sleepCalls == 0)
+        fixture.open()
+        #expect(fixture.content.menu.item(withTitle: "Status: macOS is preparing an update — won’t force sleep") != nil)
+        #expect(fixture.content.menu.item(withTitle: "Would block sleep without Dream Of Spring:") == nil)
+        fixture.sensors.inputs.blockers = [app]
+        fixture.enforcer.tick()
+        #expect(fixture.sensors.sleepCalls == 1)
+    }
+
+    /// Regression: with a readable timer, the menu promised forced sleep that
+    /// macOS refuses while another app has turned sleep off.
+    @Test func menuPromisesNoSleepWhileAnotherAppHasTurnedItOff() throws {
+        let fixture = Fixture()
+        fixture.sensors.inputs.settings = PowerSettings(timeoutSeconds: 3600, source: "Battery Power")
+        fixture.sensors.inputs.battery = BatteryState(percentage: 25, isOnBatteryPower: true)
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.blockers = [Blocker(pid: 1, identifier: .bundleID("app"), displayName: "App", reason: "Video")]
+        for disabled in [false, true] {
+            fixture.sensors.inputs.isSleepDisabledElsewhere = disabled
+            fixture.sensors.uptime += 200
+            fixture.enforcer.tick()
+            fixture.open()
+            let titles = fixture.content.menu.items.map(\.title)
+            #expect(titles.contains("Would block sleep without Dream Of Spring:") != disabled)
+            #expect(titles.contains("Asking to keep the Mac awake:") == disabled)
+            #expect(titles.contains { $0.contains("force sleep in") || $0.contains("sleep within") } != disabled)
+            #expect(titles.contains { $0.hasPrefix("Sleep timer:") })
+            #expect((fixture.enforcer.batteryWarningPlan == nil) == disabled)
+        }
+        try requireWarning(in: fixture.content.menu, containing: "Sleep is turned off, perhaps by another keep-awake app")
+    }
+
+    @Test func overheatingExplainsWhyKeepAwakeIsOnHold() throws {
+        let fixture = Fixture()
+        fixture.sensors.inputs.lidState = .open
+        fixture.sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: false)
+        fixture.enforcer.keepAwake(minutes: 5)
+        fixture.sensors.inputs.isTooHotForKeepAwake = true
+        fixture.enforcer.tick()
+        fixture.open()
+        try requireWarning(in: fixture.content.menu, containing: "Let your Mac cool down")
+        #expect(fixture.enforcer.closedLidLeaseSeconds == 0)
     }
 }

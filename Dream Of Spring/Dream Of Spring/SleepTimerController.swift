@@ -15,9 +15,12 @@ final class SleepTimerController {
     typealias Transport = @MainActor (Int, SleepTimerSource, @escaping Reply) -> Void
 
     private(set) var settings: SleepTimerSettings?
-    /// Most recent failure, cleared by the next successful change.
+    /// Most recent failure, cleared by the next successful change or once the
+    /// requested timer turns out to be set.
     private(set) var failure: String?
     private(set) var isChanging = false
+    /// A change can succeed even though its confirmation never arrived.
+    private var failedChange: (minutes: Int, source: SleepTimerSource)?
     private let readSettings: @MainActor () -> SleepTimerSettings?
     private let transport: Transport?
     private let readServiceStatus: @MainActor () -> SMAppService.Status
@@ -29,7 +32,7 @@ final class SleepTimerController {
     init(disabled: Bool = EnforcementRuntime.isDisabled,
          readSettings: (@MainActor () -> SleepTimerSettings?)? = nil,
          transport: Transport? = nil,
-         requestTimeout: Duration = .seconds(5),
+         requestTimeout: Duration = .seconds(7),
          readServiceStatus: @MainActor @escaping () -> SMAppService.Status = {
              SMAppService.daemon(plistName: ClosedLidService.plistName).status
          }) {
@@ -57,6 +60,10 @@ final class SleepTimerController {
 
     func refresh() {
         settings = readSettings()
+        if let failedChange, settings?.timers[failedChange.source]?.systemMinutes == failedChange.minutes {
+            self.failedChange = nil
+            failure = nil
+        }
     }
 
     func set(minutes: Int, for source: SleepTimerSource, completion: @escaping @MainActor () -> Void = {}) {
@@ -72,6 +79,7 @@ final class SleepTimerController {
             }
         }
         failure = nil
+        failedChange = nil
         isChanging = true
         generation += 1
         let ticket = generation
@@ -83,6 +91,7 @@ final class SleepTimerController {
             self.connection = nil
             self.isChanging = false
             self.failure = success ? nil : (detail.isEmpty ? "Could not change the sleep timer" : detail)
+            self.failedChange = success ? nil : (minutes, source)
             self.refresh()
             completion()
         }

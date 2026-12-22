@@ -8,9 +8,7 @@ import Testing
 
 @MainActor
 struct ClosedLidTests {
-    private func defaults() -> UserDefaults {
-        UserDefaults(suiteName: "ClosedLidTests." + UUID().uuidString)!
-    }
+    private func defaults() -> UserDefaults { MemoryDefaults() }
 
     private func inputs() -> EnforcerReadings {
         EnforcerReadings(idleSeconds: 1000, settings: PowerSettings(timeoutSeconds: 60, source: "AC Power"),
@@ -170,6 +168,7 @@ struct ClosedLidTests {
         app.tick()
         #expect(app.closedLidLeaseSeconds == 10)
         sensors.inputs.battery = BatteryState(percentage: 80, isOnBatteryPower: true)
+        sensors.uptime = 16 // Past the grace for a loose plug.
         app.tick()
         #expect(app.closedLidLeaseSeconds == 0)
         app.closedLidPreferences.set(ClosedLidPermission(onlyOnExternalPower: false), for: .bundleID("backup"))
@@ -297,6 +296,8 @@ nonisolated private final class LeaseFixture {
     var writes: [Bool] = []
     var failRestore = false
     var failJournal = false
+    /// The file was written, but saving it couldn't be confirmed.
+    var failJournalSync = false
     func makeLease(recovering: Bool = false) -> ClosedLidLease {
         ClosedLidLease(recovering: recovering, readDisabled: { self.disabled }, writeDisabled: {
             self.writes.append($0)
@@ -306,7 +307,7 @@ nonisolated private final class LeaseFixture {
         }, journal: {
             if self.failJournal { return false }
             self.journaled = $0
-            return true
+            return !($0 && self.failJournalSync)
         })
     }
 }
@@ -435,6 +436,33 @@ struct ClosedLidLeaseTests {
         fixture.failJournal = true
         #expect(!fixture.makeLease().renew(seconds: 10, now: 0, permitted: true))
         #expect(fixture.writes.isEmpty)
+    }
+
+    /// Regression: a file left behind makes the next helper turn off an
+    /// override that belongs to another utility.
+    @Test func unconfirmedJournalIsRemovedWithoutTouchingTheSetting() {
+        let fixture = LeaseFixture()
+        fixture.failJournalSync = true
+        let lease = fixture.makeLease()
+        #expect(!lease.renew(seconds: 10, now: 0, permitted: true))
+        #expect(!fixture.journaled)
+        #expect(!lease.ownsOverride)
+        #expect(lease.error.contains("save the settings"))
+        #expect(fixture.writes.isEmpty)
+    }
+
+    @Test func failedRestorationsAreCountedUntilOneSucceeds() {
+        let fixture = LeaseFixture()
+        let lease = fixture.makeLease()
+        #expect(lease.renew(seconds: 10, now: 0, permitted: true))
+        fixture.failRestore = true
+        for _ in 0..<3 { lease.expire(now: 20, permitted: true) }
+        #expect(lease.failedRestorations == 3)
+        fixture.failRestore = false
+        fixture.failJournal = true
+        #expect(!lease.expire(now: 21, permitted: true))
+        #expect(lease.failedRestorations == 0, "Sleep is restored; restarting for the journal would repeat the write")
+        #expect(lease.ownsOverride)
     }
 
     @Test func batteryOrPowerVetoReleasesWithoutWaitingForExpiry() {

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise replacement and rollback with isolated bundles and no real app quits.
 set -euo pipefail
+# Under macOS's bash 3.2, `set -e` ignores a failing [[ ]], so check each one.
+fail() { echo "FAIL: $1" >&2; exit 1; }
 WORK="$(mktemp -d -t dos-install)"
 trap 'rm -rf "$WORK"' EXIT
 APP="Dream Of Spring.app"
@@ -31,15 +33,15 @@ for FAIL in copy incomplete move none; do
     status=0
     (cd package && bash scripts/install-bundle.sh "$APP" "$WORK/Applications") || status=$?
     if [[ "$FAIL" == none ]]; then
-        [[ "$status" == 0 && "$(cat "Applications/$APP/version")" == new ]]
+        [[ "$status" == 0 && "$(cat "Applications/$APP/version")" == new ]] || fail "the new app must be installed (exit $status)"
     else
-        [[ "$status" != 0 && "$(cat "Applications/$APP/version")" == old ]]
+        [[ "$status" != 0 && "$(cat "Applications/$APP/version")" == old ]] || fail "$FAIL failure must keep the old app (exit $status)"
     fi
     if [[ "$FAIL" == copy || "$FAIL" == incomplete ]]; then
-        [[ ! -e events ]]
+        [[ ! -e events ]] || fail "$FAIL failure must not quit the running app"
         chmod +x "package/$APP/Contents/MacOS/DreamOfSpringLidHelper"
     fi
-    [[ -z "$(find Applications -name '.dream-of-spring.*')" ]]
+    [[ -z "$(find Applications -name '.dream-of-spring.*')" ]] || fail "$FAIL must not leave a staging folder"
 done
-[[ "$(grep -c quit events)" == 2 ]]
+[[ "$(grep -c quit events)" == 2 ]] || fail "only complete copies may quit the running app"
 echo "PASS: failed copies preserve the running app, failed moves roll back, and replacements install cleanly"

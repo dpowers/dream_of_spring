@@ -8,7 +8,7 @@ import Testing
 
 @MainActor struct SleepDeadlineTests {
     private func whitelist() -> Whitelist {
-        Whitelist(defaults: UserDefaults(suiteName: "SleepDeadlineTests." + UUID().uuidString)!)
+        Whitelist(defaults: MemoryDefaults())
     }
     private func decide(idle: Double, deadline: Double?) -> EnforcerAction {
         Decider.decide(EnforcerSnapshot(idleSeconds: idle, configuredTimeoutSeconds: 600,

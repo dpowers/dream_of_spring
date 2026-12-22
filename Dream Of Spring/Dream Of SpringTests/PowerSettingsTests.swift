@@ -7,13 +7,9 @@ import Testing
 @testable import Dream_Of_Spring
 
 struct PowerSettingsTests {
-    @Test func sleepRestorationRequiresAValidSettingsRead() {
-        let header = "System-wide power settings:\n"
-        #expect(PowerSafetyReadings.sleepDisabled(in: header) == nil)
-        #expect(PowerSafetyReadings.sleepDisabled(in: header + " SleepDisabled 1") == true)
-        #expect(PowerSafetyReadings.sleepDisabled(in: header + " SleepDisabled 0") == false)
-        #expect(PowerSafetyReadings.sleepDisabled(in: header + " SleepDisabled 2\n sleep 10") == nil)
-        #expect(PowerSafetyReadings.sleepDisabled(in: header + " sleep 0 (sleep prevented by app)") == false)
+    /// Reads only; the value depends on this Mac.
+    @Test func kernelSleepFlagIsAlwaysReadable() {
+        #expect(PowerSafetyReadings.sleepDisabled() != nil)
     }
 
     @Test func activeTimerHandlesAnnotationsAndRejectsInvalidValues() {
@@ -49,8 +45,9 @@ struct PowerSettingsTests {
         let sensors = TestSensors(EnforcerReadings(idleSeconds: 0,
             settings: PowerSettings(timeoutSeconds: 600, source: "Battery Power"),
             blockers: [Blocker(pid: 1, identifier: .bundleID("example"), displayName: "Example", reason: "Playback")]))
-        let wl = Whitelist(defaults: UserDefaults(suiteName: "SettingsTests." + UUID().uuidString)!)
-        let enforcer = SleepEnforcer(whitelist: wl, startAutomatically: false,
+        let wl = Whitelist(defaults: MemoryDefaults())
+        let enforcer = SleepEnforcer(whitelist: wl, batteryPreferences: .isolated(),
+            closedLidPreferences: .isolated(), startAutomatically: false,
             uptime: { sensors.uptime }, readInputs: { sensors.inputs }, requestSleep: { sensors.sleepCalls += 1; return true })
         enforcer.tick()
         #expect(enforcer.configuredTimeoutSeconds == 600)

@@ -14,6 +14,8 @@ external power or battery without an app assertion. Reopen the menu to check
 for **Keeping awake with lid closed** and the time left before closing the lid.
 Keep the Mac ventilated. A new selection restarts the timer from now.
 **Cancel Keep Awake** and expiry return control to normal sleep and app policies.
+If the lid is closed at that point, the Mac goes to sleep about 15 seconds later,
+unless it's in use, for example with an external display or in a call.
 System sleep, quitting and an exhausted battery allowance end
 the timer. Battery and thermal safeguards still apply.
 
@@ -26,19 +28,36 @@ remaining duration unless an app independently qualifies for protection.
 Under **App policies** (or a current blocker), enable **Allow keeping awake with
 lid closed**. Permissions persist separately from whitelist policies; existing
 whitelists never gain this permission automatically. **Only on external power**
-defaults to on and can be disabled per program. An allowed program must hold an
+defaults to on and can be disabled per program. Such protection outlasts the
+power by 15 seconds (20 in the helper), so that a loose plug doesn't end it. An allowed program must hold an
 active `PreventUserIdleSystemSleep` or legacy `NoIdleSleepAssertion`. Merely
 running, display-sleep assertions, capture and meeting detection do not qualify.
-App helpers inherit the containing app's identity. Standalone programs and
+App helpers inherit the containing app's identity. A system service such as
+WebKit's audio process counts as the app macOS holds responsible for it. Standalone programs and
 backup daemons can be selected by their exact resolved executable path; these
-additional rows do not broaden ordinary forced-sleep enforcement. Daemon
-assertions held for another process (`AssertionOnBehalfOfPID`, e.g. coreaudiod
-for any app with audio output open) get no standalone row; the client app is
-listed itself.
+additional rows do not broaden ordinary forced-sleep enforcement.
+
+An assertion that a standalone program holds for another process
+(`AssertionOnBehalfOfPID`) isn't listed if that process has a row itself, unless
+the program's own permission is what protects the Mac. Without such a row it is
+listed, because nothing else represents it (`caffeinate -w`). coreaudiod asserts
+for every app that has audio open. Those assertions count as the app's own
+("Using audio") in ordinary enforcement and its policies, unless the app already
+has a row, but never qualify for closed-lid protection. Standalone programs that
+only hold a display assertion, and `PreventSystemSleep`, are listed for
+information, as are background parts of macOS (Handoff, contact syncing), even
+those with a bundle ID or an app bundle. On battery power macOS ignores
+`PreventSystemSleep`, so it isn't listed then. None of these leads to forced sleep, but
+an app's policy still counts when another app's request would. While macOS
+prepares an update (`isForMacOSUpdate`), only the battery limit and finishing a
+lid close do.
 
 `ClosedLidPreferences` stores permissions; `ClosedLidPolicy` determines eligibility.
 Permission plus an assertion vetoes ordinary enforcement, but never the battery
-deadline. Missing lid, battery or assertion readings release protection. With
+deadline. Missing lid, battery or assertion readings release protection, as do
+critical heat and a charge of 3% or less on battery power, even with battery
+protection off: the override would also block the sleep macOS uses to save its
+state before the battery runs out. With
 saved permissions, lightweight assertion/battery/input polling runs every two
 seconds; expensive power-settings and capture reads stay at thirty seconds.
 Check the menu for active protection before closing the lid.
@@ -89,15 +108,51 @@ It exits even if restoration fails, leaving the journal for the new helper's
 startup recovery. Every file the helper compiles must also be listed in the
 build phase's input paths, or Xcode's script sandbox denies the read.
 
+The helper's launchd `ProcessType` is `Interactive`. As a `Background` job it was
+starved under CPU load: `pmset` timed out, and protection dropped or couldn't be
+undone. launchd reads the plist when the helper is registered, so an existing
+installation may need `--repair-helper` or a restart to pick up a change to it.
+
+`BoundedCommand` uses `posix_spawn`, not Foundation's `Process`, which leaks a
+descriptor and memory per run on a dispatch queue. That once left the helper
+unable to start `pmset`, with sleep disabled. As a second line of defense, the
+helper exits after 30 consecutive failed restorations. The journal stays, so the
+process that `KeepAlive` starts restores sleep first.
+
+macOS checks the lid only when it moves or when power or displays change, not
+when `disablesleep` is cleared. So if protection ends with the lid closed (timer,
+unplugging, an app finishing, heat or low battery), Dream Of Spring requests
+sleep itself. `ClosedLidSleepMonitor` waits 15 seconds for protection to resume
+and acts only if our own override was in force with the lid closed, no external
+display is online and nobody has used the Mac for 15 seconds. It reads displays
+directly because the kernel doesn't reliably update `AppleClamshellCausesSleep`
+when one is connected or disconnected with the lid closed, or when another utility
+stops allowing closed-lid use. A "no" without a display counts only while an app
+is asking to keep the Mac awake. Opening the lid, a
+missing reading or any sleep in between cancels it. Like closing the lid, this
+ignores pauses, policies and the sleep timer, but it waits until no camera,
+microphone or meeting has been seen in use for two minutes. Dark wakes and other apps' overrides never trigger
+it. This runs in the app, which can read displays and calls. If the app itself
+quits or crashes with the lid closed, the helper only restores normal sleep.
+
+macOS also drops an idle sleep that comes due while sleep is disabled, and
+doesn't schedule another when it's allowed again. When protection ends, the app
+holds an idle-sleep assertion for a second (`SleepActuator.restartIdleSleepTimer`):
+its release makes `powerd` restart the timer with the time that's left.
+
 Public idle assertions do not override lid closure. The helper uses `pmset -a
 disablesleep` for a renewable lease of at most ten seconds. This system-wide
 override can suppress **Apple menu → Sleep**. To sleep manually, cancel any
 Keep Awake timer and turn off closed-lid protection for any active apps first.
 Screens can still sleep.
 The helper checks battery protection independently (falling back to
-`HIDIdleTime` if the event-state counters read zero in its session-less context), drops protection on power
-source changes and critical thermal state, and restores sleep on disconnect,
-expiry, termination and startup recovery. A durable root-owned journal under
+`HIDIdleTime` if the event-state counters read zero in its session-less context), drops protection when a
+condition above no longer holds, and restores sleep on disconnect, expiry,
+termination and startup recovery. A changed power source alone isn't a reason:
+macOS checks a closed lid when a charger is connected, so even a brief gap would
+put a protected Mac to sleep. The app and the helper read the kernel's own flag
+(`SleepDisabled` on `IOPMrootDomain`), not `pmset -g`, which shows the saved
+preference. A durable root-owned journal under
 `/var/db/art.gardenplanner.Dream-Of-Spring` records ownership before setting the
 override. Existing sleep-disable settings belonging to another utility are
 rejected. Concurrent utilities writing the same global flag cannot be reliably
@@ -162,14 +217,16 @@ continuous monotonic clock that includes sleep. While the app runs, only a new
 hardware input count renews the allowance; background wake and HID idle-counter
 resets cannot do so. A full wake instead floors the deadline at sixty seconds
 (`BatteryProtection.noteWake`), so opening the lid on an expired allowance shows
-the warning rather than sleeping before a key can be pressed. This distinguishes ordinary synthetic session events, not
+the warning rather than sleeping before a key can be pressed. Switching from
+external power to battery does the same, because idle time on external power used
+none of the battery. The input count distinguishes ordinary synthetic session events, not
 malicious software impersonating hardware. Remote-control tools may report
 input differently. Normal enforcement still uses the existing HIDIdleTime.
 
 The last minute shows a nonactivating warning panel over other applications.
-Keyboard/pointer input dismisses it and renews the allowance. It adds no grace:
-startup or a charge drop past an already-expired deadline can request sleep
-immediately. Power-source notifications and wake notifications trigger fresh
+Keyboard/pointer input dismisses it and renews the allowance. It adds no grace
+of its own: startup or a charge drop past an already-expired deadline can request
+sleep immediately. Power-source notifications and wake notifications trigger fresh
 reads; full polling runs every 30 seconds, with lightweight battery/input polls
 each second during the warning. The existing 120-second actuator retry cooldown
 still applies if macOS does not stay asleep. Tests never invoke the real actuator.
@@ -177,7 +234,7 @@ still applies if macOS does not stay asleep. Tests never invoke the real actuato
 The implementation in v1 follows the phases described in `PLAN.md`. App
 Sandbox is **off** (personal-use, not Mac App Store); the actuator calls
 `IOPMSleepSystem` directly from the GUI process. Only the optional closed-lid
-override uses the privileged helper described above.
+override and changes to sleep timers use the privileged helper described above.
 
 ## Layout
 
@@ -195,7 +252,7 @@ dream_of_spring/                          ← repo root (this file)
     │   ├── CaptureActivity.swift         ← camera/mic in-use reads (CoreMediaIO + CoreAudio)
     │   ├── SleepActuator.swift           ← IOPMSleepSystem wrapper
     │   ├── Decider.swift                 ← pure: snapshot → action (unit-tested)
-    │   ├── Whitelist.swift               ← UserDefaults-backed Set<AppIdentifier>
+    │   ├── Whitelist.swift               ← UserDefaults-backed sleep policy per app
     │   ├── LaunchAtLogin.swift           ← SMAppService wrapper
     │   ├── MenuContent.swift             ← native menu snapshot built on opening
     │   └── Assets.xcassets
@@ -208,8 +265,9 @@ Source folders use Xcode's **file-system synchronized groups**
 folder and Xcode picks them up — do **not** hand-edit `project.pbxproj` to
 register sources.
 
-The status menu uses an AppKit `NSMenu` populated in `menuWillOpen`. Keep its
-items stable during tracking: reactive rebuilds from the sleep monitor can
+The status menu uses an AppKit `NSMenu` populated in `menuNeedsUpdate`, because
+AppKit forbids changing items in `menuWillOpen`. Keep its items stable during
+tracking: reactive rebuilds from the sleep monitor can
 dismiss nested submenus. Status text and checkmarks refresh on the next opening;
 actions read current model state, and monitoring continues while the menu is
 open. The status icon observes the model separately from the menu.
@@ -256,7 +314,7 @@ open "$(xcodebuild -project 'Dream Of Spring.xcodeproj' -scheme 'Dream Of Spring
   generated Info.plist's version keys that the stamp's `Set` requires —
   deleting them fails the build. The menu shows the version as "Version …"
   above Quit.
-- **Tests:** unit target uses Swift Testing (`#expect`, `@Test`); UI target uses XCTest. Run with `xcodebuild … test -only-testing:"Dream Of SpringTests"` to skip the slower UI tests.
+- **Tests:** unit target uses Swift Testing (`#expect`, `@Test`); UI target uses XCTest. The test host shares the installed app's bundle ID, so pass `MemoryDefaults` to anything that stores preferences: `.standard` is the user's real settings, and named suites leave files in `~/Library/Preferences`. UI tests quit a running installed copy. Run with `xcodebuild … test -only-testing:"Dream Of SpringTests"` to skip the slower UI tests.
 - **Logging subsystem:** `art.gardenplanner.dream-of-spring`. Stream with `log stream --predicate 'subsystem == "art.gardenplanner.dream-of-spring"'`.
 
 ## How the app actually works (mental model)
@@ -273,7 +331,7 @@ that suppress that timer indefinitely. The app:
    assertions via daemons (`avconferenced`, `coreaudiod`) that never appear
    in the blocker list, so the whitelist cannot protect a live call; the
    capture veto does. A power assertion named like a call
-   (WebRTC, screen sharing, VoIP; `MeetingActivity`) is a second veto for
+   (WebRTC, screen sharing, VoIP, call in progress; `MeetingActivity`) is a second veto for
    camera-off calls. A meeting app merely running is deliberately not one;
    an always-allow policy protects an app while it holds its own assertion.
 3. If the decider says `.requestSleep`, calls `SleepActuator.sleepNow()`,
@@ -281,6 +339,8 @@ that suppress that timer indefinitely. The app:
    `pmset sleepnow` uses. This sleep request overrides
    `PreventUserIdleSystemSleep` assertions because it's user-initiated, not
    idle-driven.
+   While another user is on the console, only battery protection acts, because
+   that user's own settings and policies apply.
 4. After firing, a 120 s cooldown suppresses retry. A 15 s grace window past
    the configured timeout absorbs measurement skew between the OS and our
    `HIDIdleTime` read.
@@ -301,7 +361,8 @@ Worst-case latency past the configured timeout: poll (≤30 s) + grace (15 s)
 - **Real user idle time:** `IOHIDSystem` registry property `HIDIdleTime`
   (nanoseconds). Robust; no `CGEventType.any` enum-cast hazards.
 - **Who is holding sleep awake:** `IOPMCopyAssertionsByProcess`, filtered to
-  `PreventUserIdleSystemSleep` with level > 0.
+  the idle system- and display-sleep types (current and legacy names) and
+  `PreventSystemSleep`, with level > 0.
 - **Force sleep:** `IOPMFindPowerManagement(kIOMainPortDefault)` →
   `IOPMSleepSystem(port)` → `IOServiceClose(port)`.
 - **Camera in use:** CoreMediaIO — enumerate `kCMIOHardwarePropertyDevices`,
@@ -321,8 +382,9 @@ Worst-case latency past the configured timeout: poll (≤30 s) + grace (15 s)
 - Display sleep itself — not enforced. Display assertions are included in
   ordinary blocker detection because they transitively prevent system idle
   sleep, but they never qualify for closed-lid protection.
-- `PreventSystemSleep` (kernel / I/O subsystem) — the sleep request can fail
-  here; we log and back off via the cooldown rather than escalating.
+- `PreventSystemSleep` (`caffeinate -s`, kernel / I/O subsystem) — listed in the
+  menu but never a reason to force sleep. A request made for another app can fail
+  while it's held; we log and back off via the cooldown rather than escalating.
 - Releasing other processes' assertions — only the owning process can; we
   don't try.
 - Killing offending processes — `powerd` itself holds

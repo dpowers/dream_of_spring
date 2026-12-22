@@ -19,7 +19,7 @@ else
 fi
 
 echo
-echo "If Launch-at-Login was enabled, the entry under"
-echo "  System Settings → General → Login Items"
-echo "should clear automatically once macOS notices the bundle is gone, but"
-echo "you can remove it manually if it lingers."
+echo "macOS removes Dream Of Spring's background helper and login item entries from"
+echo "  System Settings → General → Login Items & Extensions"
+echo "once it notices that the app is gone. If the background helper is still"
+echo "listed, turn it off there."

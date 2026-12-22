@@ -8,9 +8,11 @@ import Testing
 
 struct BlockerStatusTests {
     private func status(policy: Bool = true, deadline: Double? = 315, idle: Double = 0,
-                        participates: Bool = true, lid: Bool = false, battery: Double? = nil) -> BlockerStatus {
+                        participates: Bool = true, lid: Bool = false, battery: Double? = nil,
+                        forced: Double? = nil) -> BlockerStatus {
         BlockerStatus.evaluate(participatesInEnforcement: participates, hasPolicy: policy,
-            deadline: deadline, idleSeconds: idle, closedLidProtected: lid, batteryRemainingSeconds: battery)
+            deadline: deadline, idleSeconds: idle, closedLidProtected: lid, batteryRemainingSeconds: battery,
+            forcedSleepRemainingSeconds: forced)
     }
 
     @Test func unlistedAppIsOverridden() {
@@ -35,5 +37,13 @@ struct BlockerStatusTests {
     @Test func closedLidAndStandaloneProgramsKeepAwake() {
         #expect(status(policy: false, lid: true) == .keepingAwake(remainingSeconds: nil, reason: .closedLid))
         #expect(status(policy: false, participates: false) == .keepingAwake(remainingSeconds: nil, reason: .notEnforced))
+    }
+
+    /// Regression: "no limit" was shown although another app's request was
+    /// about to lead to forced sleep.
+    @Test func forcedSleepForAnotherAppAlsoLimitsStandalonePrograms() {
+        #expect(status(participates: false, forced: 75) == .keepingAwake(remainingSeconds: 75, reason: .notEnforced))
+        #expect(status(participates: false, battery: 30, forced: 75) == .keepingAwake(remainingSeconds: 30, reason: .notEnforced))
+        #expect(status(participates: false, forced: 0) == .overridden)
     }
 }

@@ -27,8 +27,10 @@ if ! grep -q "Developer ID Application" <<< "$IDENTITIES"; then
     exit 1
 fi
 
-DERIVED="$(mktemp -d -t dos-build)"
-STAGE="$(mktemp -d -t dos-stage)"
+# mktemp -t ignores TMPDIR on macOS.
+TEMP_ROOT="${TMPDIR:-/tmp}"
+DERIVED="$(mktemp -d "${TEMP_ROOT%/}/dos-build.XXXXXXXX")"
+STAGE="$(mktemp -d "${TEMP_ROOT%/}/dos-stage.XXXXXXXX")"
 cleanup() {
     local status=$?
     if [[ "$status" == 0 ]]; then

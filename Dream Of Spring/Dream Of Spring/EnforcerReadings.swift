@@ -15,6 +15,12 @@ struct EnforcerReadings {
     var humanInputCount: UInt64? = nil
     var humanIdleSeconds: TimeInterval? = nil
     var lidState: LidState = .unavailable
+    var closingLidCausesSleep: Bool? = nil
+    var externalDisplayOnline: Bool? = nil
+    var isTooHotForKeepAwake: Bool = false
+    /// Sleep is turned off, but not by our own override.
+    var isSleepDisabledElsewhere: Bool = false
+    var anotherUserIsOnConsole: Bool = false
     var assertionsAvailable: Bool = true
 
     static func read(ownLeaseActive: Bool = false) -> Self {
@@ -27,9 +33,11 @@ struct EnforcerReadings {
         // Read idle last so the pmset subprocess cannot leave an old HID sample.
         var result = Self(idleSeconds: PowerSafetyReadings.hidIdleSeconds(), settings: settings,
                           blockers: [], cameraActivity: camera, microphoneActivity: microphone,
-                          battery: battery, humanInputCount: human.count, humanIdleSeconds: human.idle,
-                          lidState: PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable)
+                          battery: battery, humanInputCount: human.count, humanIdleSeconds: human.idle)
+        result.updateLid()
         result.updateAssertions(assertions)
+        result.anotherUserIsOnConsole = PowerInfo.anotherUserIsOnConsole()
+        result.isSleepDisabledElsewhere = !ownLeaseActive && PowerSafetyReadings.sleepDisabled() == true
         return result
     }
 
@@ -42,9 +50,16 @@ struct EnforcerReadings {
         result.humanInputCount = human.count
         result.humanIdleSeconds = human.idle
         result.idleSeconds = PowerSafetyReadings.hidIdleSeconds()
-        result.lidState = PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable
+        result.updateLid()
         if refreshAssertions { result.updateAssertions(PowerInfo.assertionSnapshot()) }
         return result
+    }
+
+    private mutating func updateLid() {
+        lidState = PowerSafetyReadings.lidIsClosed().map { $0 ? .closed : .open } ?? .unavailable
+        closingLidCausesSleep = PowerSafetyReadings.closingLidCausesSleep()
+        externalDisplayOnline = PowerInfo.externalDisplayIsOnline()
+        isTooHotForKeepAwake = ProcessInfo.processInfo.thermalState == .critical
     }
 
     /// A short call or a failed read between full polls must restart the

@@ -169,6 +169,27 @@ struct BatteryBudgetTests {
         #expect(protection.plan?.shouldWarn == false)
     }
 
+    /// Regression: after an hour idle on external power, unplugging a Mac at
+    /// 28% put it to sleep at once, in front of whoever had unplugged it.
+    @Test func unpluggingLeavesTimeToReact() {
+        var protection = BatteryProtection()
+        protection.update(battery: battery(28, onBattery: false), idle: 3600, inputCount: 1, now: 3600, enabled: true, reserve: 20)
+        protection.update(battery: nil, idle: 3601, inputCount: 1, now: 3601, enabled: true, reserve: 20)
+        protection.update(battery: battery(28), idle: 3602, inputCount: 1, now: 3602, enabled: true, reserve: 20)
+        #expect(protection.plan?.remainingSeconds == 60)
+        #expect(protection.plan?.shouldWarn == true)
+        protection.update(battery: battery(28), idle: 3632, inputCount: 1, now: 3632, enabled: true, reserve: 20)
+        #expect(protection.plan?.remainingSeconds == 30, "Staying on battery doesn't extend it")
+        protection.update(battery: battery(28), idle: 3662, inputCount: 1, now: 3662, enabled: true, reserve: 20)
+        #expect(protection.plan?.remainingSeconds == 0)
+    }
+
+    @Test func keepAwakeStopsBeforeTheBatteryRunsOut() {
+        #expect(battery(3).isTooLowForKeepAwake)
+        #expect(!battery(4).isTooLowForKeepAwake)
+        #expect(!battery(1, onBattery: false).isTooLowForKeepAwake)
+    }
+
     @Test func externalPowerMissingDataAndDisableRemoveOverride() {
         for replacement: BatteryState? in [battery(5, onBattery: false), nil] {
             var protection = BatteryProtection()
@@ -199,10 +220,10 @@ struct BatteryProtectionTests {
     }
 
     private func makeEnforcer(_ sensors: TestSensors) -> SleepEnforcer {
-        let defaults = UserDefaults(suiteName: "BatteryTests." + UUID().uuidString)!
+        let defaults = MemoryDefaults()
         return SleepEnforcer(whitelist: Whitelist(defaults: defaults),
             batteryPreferences: BatteryPreferences(defaults: defaults),
-            startAutomatically: false, uptime: { sensors.uptime }, readInputs: { sensors.inputs },
+            closedLidPreferences: ClosedLidPreferences(defaults: defaults), startAutomatically: false, uptime: { sensors.uptime }, readInputs: { sensors.inputs },
             requestSleep: { sensors.sleepCalls += 1; return true })
     }
 
@@ -298,9 +319,7 @@ struct BatteryProtectionTests {
     }
 
     @Test func preferencesPersistAndApplyWithoutRelaunch() {
-        let suite = "BatteryPreferencesTests." + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let preferences = BatteryPreferences(defaults: defaults)
         #expect(preferences.isEnabled)
         #expect(preferences.reservePercentage == 20)
